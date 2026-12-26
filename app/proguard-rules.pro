@@ -1,0 +1,2 @@
+-keep class com.tvguard.box.data.** { *; }
+-keep class com.tvguard.box.telegram.** { *; }

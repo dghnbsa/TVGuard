@@ -1,0 +1,433 @@
+package com.tvguard.box.service
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.tvguard.box.R
+import com.tvguard.box.TVGuardApp
+import com.tvguard.box.admin.GuardDeviceAdminReceiver
+import com.tvguard.box.data.GuardPrefs
+import com.tvguard.box.data.ScheduleManager
+import com.tvguard.box.lock.LockOverlayManager
+import com.tvguard.box.monitor.UsageMonitor
+import com.tvguard.box.telegram.TelegramBotClient
+import com.tvguard.box.telegram.TelegramCommandHandler
+import com.tvguard.box.ui.LockActivity
+import com.tvguard.box.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class GuardForegroundService : Service() {
+
+    companion object {
+        private const val NOTIF_ID = 1001
+        private const val ACTION_START = "com.tvguard.box.ACTION_START"
+        private const val ACTION_REEVALUATE = "com.tvguard.box.ACTION_REEVALUATE"
+        private const val ACTION_REASSERT_LOCK = "com.tvguard.box.ACTION_REASSERT_LOCK"
+        private const val ACTION_NOTIFY_TAMPER = "com.tvguard.box.ACTION_NOTIFY_TAMPER"
+        private const val ACTION_NOTIFY_BLOCKED_APP = "com.tvguard.box.ACTION_NOTIFY_BLOCKED_APP"
+        private const val EXTRA_FROM_BOOT = "extra_from_boot"
+        private const val EXTRA_MESSAGE = "extra_message"
+        private const val EXTRA_PACKAGE = "extra_package"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var telegramConnected: Boolean = false
+            private set
+
+        @Volatile
+        var lastTelegramError: String = ""
+            private set
+
+        fun start(context: Context, fromBoot: Boolean = false) {
+            val intent = Intent(context, GuardForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_FROM_BOOT, fromBoot)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, GuardForegroundService::class.java))
+        }
+
+        fun requestReevaluate(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, GuardForegroundService::class.java).apply {
+                action = ACTION_REEVALUATE
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun requestReassertLock(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, GuardForegroundService::class.java).apply {
+                action = ACTION_REASSERT_LOCK
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun notifyTamperAttempt(context: Context, message: String) {
+            val intent = Intent(context, GuardForegroundService::class.java).apply {
+                action = ACTION_NOTIFY_TAMPER
+                putExtra(EXTRA_MESSAGE, message)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun notifyBlockedAppAttempt(context: Context, packageName: String) {
+            val intent = Intent(context, GuardForegroundService::class.java).apply {
+                action = ACTION_NOTIFY_BLOCKED_APP
+                putExtra(EXTRA_PACKAGE, packageName)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var prefs: GuardPrefs
+    private lateinit var usageMonitor: UsageMonitor
+    private lateinit var lockOverlay: LockOverlayManager
+    private lateinit var botClient: TelegramBotClient
+    private lateinit var commandHandler: TelegramCommandHandler
+
+    private var monitorJob: Job? = null
+    private var pollingJob: Job? = null
+    private var currentlyLocked: Boolean = false
+    private var lastAutoLockReason: String = ""
+    private var lastBlockedNotifyMs: Long = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        prefs = GuardPrefs(this)
+        usageMonitor = UsageMonitor(this, prefs)
+        botClient = TelegramBotClient()
+
+        GuardDeviceAdminReceiver.enforceDeviceOwnerProtections(this)
+
+        lockOverlay = LockOverlayManager(
+            context = this,
+            onParentPinVerified = {
+                prefs.manualLock = false
+                prefs.overrideUntilMs = System.currentTimeMillis() + 30 * 60_000L
+                prefs.parentSessionUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
+                currentlyLocked = false
+                GuardAccessibilityService.isLockedState = false
+                LockActivity.dismissIfOpen()
+                sendAlertToAdmins("🔑 Phụ huynh vừa mở khoá <b>${prefs.boxName}</b> trực tiếp trên TV bằng mã PIN (mở tạm 30 phút).")
+            },
+            pinValidator = { input -> input == prefs.parentPin }
+        )
+
+        commandHandler = TelegramCommandHandler(
+            context = this,
+            prefs = prefs,
+            usageMonitor = usageMonitor,
+            botClient = botClient,
+            onPolicyChanged = {
+                serviceScope.launch { evaluatePolicyAndEnforce(notifyOnAutoLock = false) }
+            },
+            onShowBanner = { msg ->
+                lockOverlay.showBannerMessage(msg, durationMs = 12_000L, isWarning = false)
+            }
+        )
+
+        startForegroundWithType(buildNotification("Đang giám sát Android Box..."))
+        startMonitorLoop()
+        startTelegramPollingLoop()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                val fromBoot = intent.getBooleanExtra(EXTRA_FROM_BOOT, false)
+                if (fromBoot) {
+                    sendAlertToAdmins("🟢 <b>${prefs.boxName}</b> vừa khởi động và kết nối lại (Online).")
+                }
+            }
+            ACTION_REEVALUATE -> {
+                serviceScope.launch { evaluatePolicyAndEnforce(notifyOnAutoLock = false) }
+            }
+            ACTION_REASSERT_LOCK -> {
+                serviceScope.launch {
+                    if (currentlyLocked) {
+                        evaluatePolicyAndEnforce(notifyOnAutoLock = false, forceShow = true)
+                    }
+                }
+            }
+            ACTION_NOTIFY_TAMPER -> {
+                val msg = intent.getStringExtra(EXTRA_MESSAGE)
+                if (!msg.isNullOrBlank()) {
+                    sendAlertToAdmins("📺 <b>${prefs.boxName}</b>\n$msg")
+                }
+            }
+            ACTION_NOTIFY_BLOCKED_APP -> {
+                val pkg = intent.getStringExtra(EXTRA_PACKAGE)
+                if (!pkg.isNullOrBlank()) {
+                    handleBlockedAppDetected(pkg)
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun handleBlockedAppDetected(pkg: String) {
+        val label = usageMonitor.getAppLabel(pkg)
+        lockOverlay.showBannerMessage("🚫 Ứng dụng $label đã bị phụ huynh chặn!", durationMs = 6_000L, isWarning = true)
+        val now = System.currentTimeMillis()
+        if (now - lastBlockedNotifyMs > 60_000L) {
+            lastBlockedNotifyMs = now
+            sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Đã chặn mở ứng dụng <b>$label</b> (<code>$pkg</code>).")
+        }
+    }
+
+    private fun startForegroundWithType(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, TVGuardApp.CHANNEL_ID)
+            .setContentTitle("TVGuard — ${prefs.boxName}")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_tvguard)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private fun startMonitorLoop() {
+        monitorJob?.cancel()
+        monitorJob = serviceScope.launch {
+            val tickSeconds = 3L
+            while (isActive) {
+                try {
+                    val screenOn = usageMonitor.isScreenActive()
+                    val fgPkg = usageMonitor.getCurrentForegroundPackage()
+
+                    if (screenOn && !currentlyLocked && !fgPkg.isNullOrBlank() && fgPkg != packageName) {
+                        if (fgPkg in prefs.getBlockedPackages()) {
+                            GuardAccessibilityService.requestGoHome()
+                            handleBlockedAppDetected(fgPkg)
+                        } else {
+                            prefs.addUsageTick(tickSeconds, fgPkg)
+                        }
+                    }
+
+                    evaluatePolicyAndEnforce(notifyOnAutoLock = true)
+                    checkWarnings(screenOn)
+                } catch (_: Exception) {
+                }
+                delay(tickSeconds * 1000L)
+            }
+        }
+    }
+
+    private fun evaluatePolicyAndEnforce(notifyOnAutoLock: Boolean, forceShow: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
+        val hasOverride = nowMs < prefs.overrideUntilMs
+        val schedEval = ScheduleManager.evaluateNow(prefs.getSchedule())
+        val usedSec = prefs.getUsedSecondsToday()
+        val limitSec = prefs.getEffectiveDailyLimitSeconds()
+        val overDailyLimit = limitSec > 0L && usedSec >= limitSec
+
+        var shouldLock = false
+        var title = ""
+        var message = ""
+        var subInfo = ""
+        var autoReasonKey = ""
+
+        if (prefs.manualLock) {
+            shouldLock = true
+            title = "TV đã bị khoá từ xa"
+            message = prefs.customLockMessage.ifBlank { "Phụ huynh đã khoá Android Box." }
+            subInfo = "Liên hệ phụ huynh hoặc mở bằng Telegram / mã PIN."
+            autoReasonKey = "manual"
+        } else if (!hasOverride && !schedEval.allowed) {
+            shouldLock = true
+            title = "Ngoài khung giờ xem TV"
+            message = "Hiện tại không phải khung giờ được phép xem TV."
+            subInfo = "Khung giờ tiếp theo: ${schedEval.nextAllowedText}"
+            autoReasonKey = "schedule"
+        } else if (!hasOverride && overDailyLimit) {
+            shouldLock = true
+            title = "Hết thời gian xem TV hôm nay"
+            val limitMin = limitSec / 60L
+            message = "Bạn đã xem đủ $limitMin phút trong ngày hôm nay."
+            subInfo = "Hãy nghỉ ngơi hoặc nhờ phụ huynh cấp thêm thời gian qua Telegram."
+            autoReasonKey = "quota"
+        }
+
+        if (shouldLock) {
+            val newlyLocked = !currentlyLocked
+            currentlyLocked = true
+            GuardAccessibilityService.isLockedState = true
+
+            if (newlyLocked || forceShow || !lockOverlay.isShowing) {
+                GuardAccessibilityService.requestGoHome()
+                if (lockOverlay.canDrawOverlays()) {
+                    lockOverlay.showLock(title, message, subInfo)
+                } else {
+                    val i = Intent(this, LockActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        putExtra(LockActivity.EXTRA_TITLE, title)
+                        putExtra(LockActivity.EXTRA_MESSAGE, message)
+                        putExtra(LockActivity.EXTRA_SUBINFO, subInfo)
+                    }
+                    try {
+                        startActivity(i)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            if (newlyLocked && notifyOnAutoLock && autoReasonKey != "manual" && autoReasonKey != lastAutoLockReason) {
+                lastAutoLockReason = autoReasonKey
+                sendAlertToAdmins(
+                    "🔒 <b>${prefs.boxName} đã tự động KHOÁ!</b>\n" +
+                        "Lý do: <b>$title</b>\n" +
+                        "$message"
+                )
+            }
+        } else {
+            if (currentlyLocked || lockOverlay.isShowing) {
+                currentlyLocked = false
+                lastAutoLockReason = ""
+                GuardAccessibilityService.isLockedState = false
+                lockOverlay.hideLock()
+                LockActivity.dismissIfOpen()
+            }
+        }
+    }
+
+    private fun checkWarnings(screenOn: Boolean) {
+        if (!screenOn || currentlyLocked) return
+        if (System.currentTimeMillis() < prefs.overrideUntilMs) return
+
+        val limitSec = prefs.getEffectiveDailyLimitSeconds()
+        if (limitSec <= 0L) return
+
+        val remSec = (limitSec - prefs.getUsedSecondsToday()).coerceAtLeast(0L)
+        val remMin = remSec / 60L
+
+        if (remMin in 6..10 && !prefs.warned10m) {
+            prefs.warned10m = true
+            lockOverlay.showBannerMessage("⏳ Còn khoảng $remMin phút xem TV hôm nay!", 10_000L, isWarning = true)
+            sendAlertToAdmins("⏳ <b>${prefs.boxName}</b> chỉ còn khoảng <b>$remMin phút</b> xem TV hôm nay.")
+        } else if (remMin in 1..5 && !prefs.warned5m) {
+            prefs.warned5m = true
+            lockOverlay.showBannerMessage("⚠️ Chỉ còn $remMin phút nữa TV sẽ tự động khoá!", 12_000L, isWarning = true)
+            sendAlertToAdmins("⚠️ <b>${prefs.boxName}</b> chỉ còn <b>$remMin phút</b> nữa sẽ tự động khoá!")
+        }
+    }
+
+    private fun startTelegramPollingLoop() {
+        pollingJob?.cancel()
+        pollingJob = serviceScope.launch {
+            var announcedOnline = false
+            var backoffMs = 3_000L
+
+            while (isActive) {
+                val token = prefs.botToken
+                if (token.isBlank()) {
+                    telegramConnected = false
+                    lastTelegramError = "Chưa nhập Bot Token"
+                    delay(5_000L)
+                    continue
+                }
+
+                try {
+                    val updates = botClient.getUpdates(token, prefs.telegramOffset, timeoutSec = 25)
+                    telegramConnected = true
+                    lastTelegramError = ""
+                    backoffMs = 3_000L
+
+                    if (!announcedOnline) {
+                        announcedOnline = true
+                        val admins = prefs.getAdminChatIds()
+                        if (admins.isNotEmpty()) {
+                            sendAlertToAdmins("🟢 <b>${prefs.boxName}</b> đã kết nối Telegram và sẵn sàng giám sát.")
+                        }
+                    }
+
+                    for (upd in updates) {
+                        prefs.telegramOffset = upd.updateId + 1
+                        try {
+                            commandHandler.handleUpdate(token, upd)
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    telegramConnected = false
+                    lastTelegramError = e.message ?: "Mất kết nối Telegram"
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                }
+            }
+        }
+    }
+
+    private fun sendAlertToAdmins(htmlMessage: String) {
+        val token = prefs.botToken
+        val admins = prefs.getAdminChatIds()
+        if (token.isBlank() || admins.isEmpty()) return
+        serviceScope.launch {
+            for (chatId in admins) {
+                botClient.sendMessage(token, chatId, htmlMessage, commandHandler.mainMenuKeyboard())
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isRunning = false
+        telegramConnected = false
+        lockOverlay.hideLock()
+        GuardAccessibilityService.isLockedState = false
+        serviceScope.cancel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}

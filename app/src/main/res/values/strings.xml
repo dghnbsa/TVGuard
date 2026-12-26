@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TVGuard</string>
+    <string name="accessibility_service_label">TVGuard - Giám sát &amp; Bảo vệ TV</string>
+    <string name="accessibility_service_description">Theo dõi ứng dụng đang mở trên Android Box, bảo vệ cài đặt và ngăn trẻ thoát màn hình khoá.</string>
+    <string name="device_admin_label">TVGuard - Chống gỡ cài đặt</string>
+    <string name="device_admin_description">Ngăn chặn việc gỡ cài đặt TVGuard trái phép trên Android Box.</string>
+</resources>
