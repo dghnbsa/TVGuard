@@ -28,20 +28,20 @@
 2. Copy **Bot Token** (dạng `123456789:AAH...`).
 
 ### Bước 2: Tải & Cài đặt file APK lên Android Box
-Tải file `TVGuard-v1.1.0.apk` từ mục **Releases** của repository này:
-- **Cách 1 (USB):** Copy file `TVGuard-v1.1.0.apk` vào USB, cắm vào Android Box và cài bằng trình quản lý file.
+Tải file `releases/TVGuard-v1.2.0.apk` trong repository này:
+- **Cách 1 (USB):** Copy file `TVGuard-v1.2.0.apk` vào USB, cắm vào Android Box và cài bằng trình quản lý file.
 - **Cách 2 (ADB từ máy tính):**
   ```bash
   adb connect <IP_ANDROID_BOX>:5555
-  adb install -r TVGuard-v1.1.0.apk
+  adb install -r TVGuard-v1.2.0.apk
   ```
 
-### Bước 3: Cấu hình lần đầu trên Android Box
-1. Mở ứng dụng **TVGuard** trên Android Box.
-2. Nhập **Tên Box**, dán **Telegram Bot Token**, đặt **Giới hạn ngày** (phút) và **Mã PIN phụ huynh** (mặc định `1234`).
-3. Nhấn **Lưu & Chạy**.
-4. Mở Telegram trên điện thoại, nhắn `/start` cho bot vừa tạo → Bot sẽ tự động liên kết Chat ID của bạn làm Admin.
-5. Cấp đủ **5 quyền hệ thống** ở cột bên phải trên màn hình TVGuard (*Hiển thị trên ứng dụng khác*, *Usage Stats*, *Trợ năng*, *Quản trị viên thiết bị*, *Bỏ qua tối ưu hoá pin*).
+### Bước 3: Cấu hình lần đầu trên Android Box (Quét QR bằng điện thoại — không cần gõ bằng remote!)
+1. Mở ứng dụng **TVGuard** trên Android Box → trên màn hình sẽ hiện sẵn **Mã QR cấu hình nhanh**.
+2. Dùng điện thoại (cùng Wi-Fi với Android Box) **quét mã QR** → trang cấu hình mở ra trên trình duyệt điện thoại → dán **Telegram Bot Token**, đặt tên Box, giới hạn phút/ngày và mã PIN → bấm **Lưu cấu hình lên Android Box**.
+3. Mở Telegram trên điện thoại, nhắn `/start` cho bot vừa tạo → Bot tự động liên kết Chat ID của bạn làm Admin.
+4. Cấp đủ **5 quyền hệ thống** ở cột bên phải trên màn hình TVGuard (*Hiển thị trên ứng dụng khác*, *Usage Stats*, *Trợ năng*, *Quản trị viên thiết bị*, *Bỏ qua tối ưu hoá pin*).
+5. Thoát màn hình cài đặt TVGuard (máy chủ QR nội bộ sẽ tự động tắt).
 
 ### (Tuỳ chọn nâng cao) Cấp quyền qua ADB & Bật/Gỡ Device Owner
 ```bash

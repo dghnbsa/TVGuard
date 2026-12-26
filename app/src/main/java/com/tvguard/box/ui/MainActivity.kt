@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -26,6 +27,8 @@ import com.tvguard.box.data.ScheduleManager
 import com.tvguard.box.monitor.UsageMonitor
 import com.tvguard.box.service.GuardAccessibilityService
 import com.tvguard.box.service.GuardForegroundService
+import com.tvguard.box.setup.LocalSetupServer
+import com.tvguard.box.setup.QrCodeHelper
 import com.tvguard.box.telegram.TelegramBotClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvServiceBadge: TextView
     private lateinit var tvLiveStatus: TextView
     private lateinit var tvActionResult: TextView
+    private lateinit var ivQrSetup: ImageView
+    private lateinit var tvQrUrl: TextView
     private lateinit var etBoxName: EditText
     private lateinit var etBotToken: EditText
     private lateinit var etAdminIds: EditText
@@ -56,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPermBattery: Button
 
     private var pinAuthenticatedThisVisit = false
+    private var setupServer: LocalSetupServer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,19 +93,59 @@ class MainActivity : AppCompatActivity() {
         if (pinAuthenticatedThisVisit) {
             // Refresh 10-minute parent session while actively configuring permissions
             prefs.parentSessionUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
+            startLocalQrSetupServer()
         }
         refreshStatusUI()
     }
 
+    override fun onPause() {
+        super.onPause()
+        stopLocalQrSetupServer()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        stopLocalQrSetupServer()
         uiScope.cancel()
+    }
+
+    private fun startLocalQrSetupServer() {
+        if (setupServer != null) return
+        val server = LocalSetupServer(prefs) { summary ->
+            runOnUiThread {
+                loadConfigIntoFields()
+                GuardForegroundService.stop(this)
+                GuardForegroundService.start(this, fromBoot = false)
+                tvActionResult.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
+                tvActionResult.text = "✅ $summary — Đã tự động khởi chạy dịch vụ!"
+                refreshStatusUI()
+                Toast.makeText(this, "✅ Đã nhận cấu hình từ điện thoại!", Toast.LENGTH_LONG).show()
+            }
+        }
+        val url = server.start()
+        if (url != null) {
+            setupServer = server
+            tvQrUrl.text = url
+            val bmp = QrCodeHelper.generate(url, sizePx = 360)
+            if (bmp != null) {
+                ivQrSetup.setImageBitmap(bmp)
+            }
+        } else {
+            tvQrUrl.text = "Chưa có kết nối Wi-Fi/LAN để tạo mã QR."
+        }
+    }
+
+    private fun stopLocalQrSetupServer() {
+        setupServer?.stop()
+        setupServer = null
     }
 
     private fun bindViews() {
         tvServiceBadge = findViewById(R.id.tvServiceBadge)
         tvLiveStatus = findViewById(R.id.tvLiveStatus)
         tvActionResult = findViewById(R.id.tvActionResult)
+        ivQrSetup = findViewById(R.id.ivQrSetup)
+        tvQrUrl = findViewById(R.id.tvQrUrl)
         etBoxName = findViewById(R.id.etBoxName)
         etBotToken = findViewById(R.id.etBotToken)
         etAdminIds = findViewById(R.id.etAdminIds)
@@ -374,6 +420,7 @@ class MainActivity : AppCompatActivity() {
                 if (input.text.toString().trim() == prefs.parentPin) {
                     pinAuthenticatedThisVisit = true
                     prefs.parentSessionUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
+                    startLocalQrSetupServer()
                     dialog.dismiss()
                 } else {
                     input.error = "Sai mã PIN!"
