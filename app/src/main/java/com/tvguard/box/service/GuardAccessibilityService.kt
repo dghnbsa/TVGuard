@@ -3,6 +3,7 @@ package com.tvguard.box.service
 import android.accessibilityservice.AccessibilityService
 import android.os.Build
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 import com.tvguard.box.data.GuardPrefs
 
 class GuardAccessibilityService : AccessibilityService() {
@@ -19,6 +20,11 @@ class GuardAccessibilityService : AccessibilityService() {
         @Volatile
         var isLockedState: Boolean = false
 
+        private val IGNORED_PACKAGES = setOf(
+            "com.android.systemui",
+            "android"
+        )
+
         private val PROTECTED_PACKAGES = setOf(
             "com.android.settings",
             "com.android.tv.settings",
@@ -28,6 +34,34 @@ class GuardAccessibilityService : AccessibilityService() {
         )
 
         fun isRunning(): Boolean = instance != null
+
+        /**
+         * Actively queries the current top application window, so it works even when an app
+         * (like YouTube) has been playing continuously without emitting new window events.
+         */
+        fun getActiveForegroundPackage(): String? {
+            val svc = instance ?: return currentPackageName
+            try {
+                val rootPkg = svc.rootInActiveWindow?.packageName?.toString()
+                if (!rootPkg.isNullOrBlank() && rootPkg !in IGNORED_PACKAGES) {
+                    currentPackageName = rootPkg
+                    return rootPkg
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                val appWin = svc.windows
+                    ?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    ?.maxByOrNull { it.layer }
+                val winPkg = appWin?.root?.packageName?.toString()
+                if (!winPkg.isNullOrBlank() && winPkg !in IGNORED_PACKAGES) {
+                    currentPackageName = winPkg
+                    return winPkg
+                }
+            } catch (_: Exception) {
+            }
+            return currentPackageName
+        }
 
         fun requestGoHome(): Boolean {
             return instance?.performGlobalAction(GLOBAL_ACTION_HOME) ?: false
@@ -52,10 +86,12 @@ class GuardAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
-        if (pkg.isBlank() || pkg == "com.android.systemui") return
+        val pkg = event.packageName?.toString() ?: getActiveForegroundPackage() ?: return
+        if (pkg.isBlank() || pkg in IGNORED_PACKAGES) return
 
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
             currentPackageName = pkg
 
             // If TV is currently locked and user tried to launch another app via remote hotkey (YouTube/Netflix/Home)

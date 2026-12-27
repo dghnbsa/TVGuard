@@ -18,17 +18,29 @@ object AppBlockerCatalog {
             "com.google.android.youtube.tv",
             "com.google.android.youtube",
             "com.google.android.youtube.tvkids",
+            "com.google.android.youtube.tvmusic",
             "com.liskovsoft.smarttubetv.beta",
             "com.liskovsoft.smarttubetv",
-            "com.teamsmart.videomanager.tv"
+            "com.liskovsoft.smarttubetv2",
+            "com.yuliskov.smarttubetv",
+            "com.teamsmart.videomanager.tv",
+            "com.tizentube.cobalt",
+            "app.revanced.android.youtube",
+            "app.rvx.android.youtube"
         ),
         "yt" to listOf(
             "com.google.android.youtube.tv",
             "com.google.android.youtube",
             "com.google.android.youtube.tvkids",
+            "com.google.android.youtube.tvmusic",
             "com.liskovsoft.smarttubetv.beta",
             "com.liskovsoft.smarttubetv",
-            "com.teamsmart.videomanager.tv"
+            "com.liskovsoft.smarttubetv2",
+            "com.yuliskov.smarttubetv",
+            "com.teamsmart.videomanager.tv",
+            "com.tizentube.cobalt",
+            "app.revanced.android.youtube",
+            "app.rvx.android.youtube"
         ),
         "smarttube" to listOf(
             "com.liskovsoft.smarttubetv.beta",

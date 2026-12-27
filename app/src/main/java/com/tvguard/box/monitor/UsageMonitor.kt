@@ -54,17 +54,17 @@ class UsageMonitor(private val context: Context, private val prefs: GuardPrefs) 
     }
 
     fun getCurrentForegroundPackage(): String? {
-        // Primary: instant real-time from AccessibilityService
-        val accPkg = GuardAccessibilityService.currentPackageName
+        // Primary: live active window query from AccessibilityService
+        val accPkg = GuardAccessibilityService.getActiveForegroundPackage()
         if (!accPkg.isNullOrBlank()) {
             return accPkg
         }
-        // Fallback: UsageStatsManager recent events
+        // Fallback: UsageStatsManager recent events (6-hour lookback so long videos like YouTube are never missed)
         if (!hasUsageStatsPermission()) return null
         return try {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
             val end = System.currentTimeMillis()
-            val start = end - 10 * 60 * 1000L // last 10 minutes
+            val start = end - 6L * 60L * 60L * 1000L
             val events = usm.queryEvents(start, end)
             val event = UsageEvents.Event()
             var latestPkg: String? = null

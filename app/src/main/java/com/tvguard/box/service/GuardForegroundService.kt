@@ -317,16 +317,17 @@ class GuardForegroundService : Service() {
                     if (newlyBlocked.isNotEmpty()) {
                         warnedAppLock5m.removeAll(newlyBlocked.toSet())
                         val labels = newlyBlocked.map { usageMonitor.getAppLabel(it) }.distinct().joinToString(", ")
-                        if (!fgPkg.isNullOrBlank() && fgPkg in newlyBlocked) {
-                            GuardAccessibilityService.requestGoHome()
-                            lockOverlay.showBannerMessage("🚫 Hết giờ xem ${usageMonitor.getAppLabel(fgPkg)}! Ứng dụng đã bị chặn.", 8_000L, isWarning = true)
+                        if (fgPkg.isNullOrBlank() || fgPkg in newlyBlocked) {
+                            kickToHome()
+                            val activeLabel = if (!fgPkg.isNullOrBlank()) usageMonitor.getAppLabel(fgPkg) else labels
+                            lockOverlay.showBannerMessage("🚫 Hết giờ xem $activeLabel! Ứng dụng đã bị chặn.", 8_000L, isWarning = true)
                         }
                         sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Hết giờ cho phép! Đã tự động CHẶN: <b>$labels</b>.")
                     }
 
                     if (screenOn && !currentlyLocked && !fgPkg.isNullOrBlank() && fgPkg != packageName) {
                         if (fgPkg in prefs.getBlockedPackages()) {
-                            GuardAccessibilityService.requestGoHome()
+                            kickToHome()
                             handleBlockedAppDetected(fgPkg)
                         } else {
                             prefs.addUsageTick(tickSeconds, fgPkg)
@@ -350,6 +351,20 @@ class GuardForegroundService : Service() {
                 } catch (_: Exception) {
                 }
                 delay(tickSeconds * 1000L)
+            }
+        }
+    }
+
+    private fun kickToHome() {
+        val accOk = GuardAccessibilityService.requestGoHome()
+        if (!accOk) {
+            try {
+                val home = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(home)
+            } catch (_: Exception) {
             }
         }
     }
