@@ -1,0 +1,36 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate APK for tag
+        id: apk
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK_PATH="releases/TVGuard-${TAG}.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            APK_PATH=$(ls -t releases/*.apk | head -n 1)
+          fi
+          echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "Found APK: $APK_PATH"
+
+      - name: Create GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" "${{ steps.apk.outputs.path }}" \
+            --title "TVGuard ${TAG}" \
+            --generate-notes
