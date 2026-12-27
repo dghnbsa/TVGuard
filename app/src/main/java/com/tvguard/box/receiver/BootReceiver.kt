@@ -16,7 +16,8 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             val prefs = GuardPrefs(context)
             if (prefs.serviceEnabled) {
-                GuardForegroundService.start(context, fromBoot = true)
+                val isUpdate = action == Intent.ACTION_MY_PACKAGE_REPLACED
+                GuardForegroundService.start(context, fromBoot = !isUpdate, fromUpdate = isUpdate)
             }
         }
     }

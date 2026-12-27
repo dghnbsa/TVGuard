@@ -1,12 +1,14 @@
 package com.tvguard.box.telegram
 
 import android.content.Context
+import com.tvguard.box.BuildConfig
 import com.tvguard.box.admin.GuardDeviceAdminReceiver
 import com.tvguard.box.data.GuardPrefs
 import com.tvguard.box.data.ScheduleManager
 import com.tvguard.box.monitor.AppBlockerCatalog
 import com.tvguard.box.monitor.UsageMonitor
 import com.tvguard.box.service.GuardAccessibilityService
+import com.tvguard.box.update.ApkUpdater
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,6 +73,20 @@ class TelegramCommandHandler(
 
         if (update.callbackData != null) {
             handleCallback(token, update)
+            return
+        }
+
+        if (!update.documentFileId.isNullOrBlank()) {
+            val fileName = update.documentFileName.orEmpty()
+            if (fileName.endsWith(".apk", ignoreCase = true)) {
+                handleApkDocumentUpdate(token, update.chatId, update.documentFileId, fileName)
+            } else {
+                botClient.sendMessage(
+                    token,
+                    update.chatId,
+                    "⚠️ Chỉ hỗ trợ cập nhật bằng file <code>.apk</code> (file vừa gửi là <code>${escapeHtml(fileName.ifEmpty { "không tên" })}</code>)."
+                )
+            }
             return
         }
 
@@ -431,6 +447,28 @@ class TelegramCommandHandler(
                     mainMenuKeyboard()
                 )
             }
+            "/update" -> {
+                if (args.isBlank()) {
+                    val mode = if (GuardDeviceAdminReceiver.isDeviceOwner(context)) {
+                        "🚀 <b>Cài ngầm tự động</b> (Device Owner)"
+                    } else {
+                        "📲 <b>Cài 1 chạm trên TV</b> (chưa bật Device Owner)"
+                    }
+                    botClient.sendMessage(
+                        token,
+                        chatId,
+                        "⬆️ <b>Cập nhật TVGuard từ xa</b>\n\n" +
+                            "• Phiên bản hiện tại: <b>v${BuildConfig.VERSION_NAME}</b>\n" +
+                            "• Chế độ cài đặt: $mode\n\n" +
+                            "<b>2 cách cập nhật nhanh (không cần ADB/USB):</b>\n" +
+                            "1. <b>Gửi trực tiếp file <code>.apk</code></b> vào khung chat Telegram này.\n" +
+                            "2. Gửi lệnh <code>/update &lt;link_https_apk&gt;</code>.",
+                        mainMenuKeyboard()
+                    )
+                } else {
+                    handleUrlUpdate(token, chatId, args.trim())
+                }
+            }
             "/help" -> {
                 botClient.sendMessage(token, chatId, buildHelpText(), mainMenuKeyboard())
             }
@@ -443,6 +481,32 @@ class TelegramCommandHandler(
                 )
             }
         }
+    }
+
+    private fun handleApkDocumentUpdate(token: String, chatId: Long, fileId: String, fileName: String) {
+        botClient.sendMessage(token, chatId, "⏳ Đang tải <code>${escapeHtml(fileName)}</code> từ Telegram về Android Box...")
+        val dest = ApkUpdater.getTempApkFile(context)
+        val (dlOk, dlMsg) = botClient.downloadTelegramFile(token, fileId, dest)
+        if (!dlOk) {
+            botClient.sendMessage(token, chatId, "❌ $dlMsg", mainMenuKeyboard())
+            return
+        }
+        val res = ApkUpdater.installApk(context, prefs, dest)
+        val prefix = if (res.ok) "🚀" else "❌"
+        botClient.sendMessage(token, chatId, "$prefix ${res.message}", mainMenuKeyboard())
+    }
+
+    private fun handleUrlUpdate(token: String, chatId: Long, url: String) {
+        botClient.sendMessage(token, chatId, "⏳ Đang tải file APK từ link về Android Box...")
+        val dest = ApkUpdater.getTempApkFile(context)
+        val (dlOk, dlMsg) = botClient.downloadUrlToFile(url, dest)
+        if (!dlOk) {
+            botClient.sendMessage(token, chatId, "❌ $dlMsg", mainMenuKeyboard())
+            return
+        }
+        val res = ApkUpdater.installApk(context, prefs, dest)
+        val prefix = if (res.ok) "🚀" else "❌"
+        botClient.sendMessage(token, chatId, "$prefix ${res.message}", mainMenuKeyboard())
     }
 
     private fun handleBlockAppCommand(token: String, chatId: Long, query: String, durationMinutes: Int?) {
@@ -550,7 +614,7 @@ class TelegramCommandHandler(
         }
 
         return """
-            📺 <b>${escapeHtml(prefs.boxName)}</b> — 🟢 <b>ONLINE</b> ($nowStr)
+            📺 <b>${escapeHtml(prefs.boxName)}</b> (v${BuildConfig.VERSION_NAME}) — 🟢 <b>ONLINE</b> ($nowStr)
             
             • Màn hình TV: ${if (screenOn) "🟢 Đang bật" else "⚫ Đang tắt / Standby"}
             • Trạng thái khoá: <b>$lockReason</b>
@@ -700,6 +764,7 @@ class TelegramCommandHandler(
             • <code>/msg &lt;nội dung&gt;</code> — Hiện thông báo lên màn hình TV
             • <code>/pin &lt;4-8 số&gt;</code> — Đổi mã PIN mở khoá trên TV
             • <code>/protect on|off</code> — Bật/tắt chặn mở Cài đặt &amp; gỡ app
+            • <code>/update [link_apk]</code> — Cập nhật từ xa (hoặc thả thẳng file <code>.apk</code> vào chat)
             • /allow_uninstall — Gỡ quyền Device Owner / Device Admin để gỡ app TVGuard
         """.trimIndent()
     }

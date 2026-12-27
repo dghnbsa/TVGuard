@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.tvguard.box.BuildConfig
 import com.tvguard.box.R
 import com.tvguard.box.TVGuardApp
 import com.tvguard.box.admin.GuardDeviceAdminReceiver
@@ -46,6 +47,7 @@ class GuardForegroundService : Service() {
         private const val ACTION_NOTIFY_TAMPER = "com.tvguard.box.ACTION_NOTIFY_TAMPER"
         private const val ACTION_NOTIFY_BLOCKED_APP = "com.tvguard.box.ACTION_NOTIFY_BLOCKED_APP"
         private const val EXTRA_FROM_BOOT = "extra_from_boot"
+        private const val EXTRA_FROM_UPDATE = "extra_from_update"
         private const val EXTRA_MESSAGE = "extra_message"
         private const val EXTRA_PACKAGE = "extra_package"
 
@@ -61,10 +63,11 @@ class GuardForegroundService : Service() {
         var lastTelegramError: String = ""
             private set
 
-        fun start(context: Context, fromBoot: Boolean = false) {
+        fun start(context: Context, fromBoot: Boolean = false, fromUpdate: Boolean = false) {
             val intent = Intent(context, GuardForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_FROM_BOOT, fromBoot)
+                putExtra(EXTRA_FROM_UPDATE, fromUpdate)
             }
             try {
                 ContextCompat.startForegroundService(context, intent)
@@ -224,7 +227,10 @@ class GuardForegroundService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val fromBoot = intent.getBooleanExtra(EXTRA_FROM_BOOT, false)
-                if (fromBoot) {
+                val fromUpdate = intent.getBooleanExtra(EXTRA_FROM_UPDATE, false)
+                if (fromUpdate) {
+                    sendAlertToAdmins("✅ <b>${prefs.boxName}</b> đã cập nhật thành công lên bản <b>v${BuildConfig.VERSION_NAME}</b> và đã Online!")
+                } else if (fromBoot) {
                     sendAlertToAdmins("🟢 <b>${prefs.boxName}</b> vừa khởi động và kết nối lại (Online).")
                 }
             }

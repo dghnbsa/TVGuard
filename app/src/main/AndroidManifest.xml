@@ -21,6 +21,7 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Android TV & Box compatibility (touchscreen not required) -->
     <uses-feature
@@ -111,6 +112,10 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".update.UpdateResultReceiver"
+            android:exported="false" />
 
     </application>
 
