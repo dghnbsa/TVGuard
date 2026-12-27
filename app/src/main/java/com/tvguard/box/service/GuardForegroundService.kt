@@ -203,17 +203,12 @@ class GuardForegroundService : Service() {
         return START_STICKY
     }
 
+    private val warnedAppLock5m = mutableSetOf<String>()
+
     private fun handleBlockedAppDetected(pkg: String) {
         val label = usageMonitor.getAppLabel(pkg)
-        val expireAt = prefs.getBlockedExpiryMap()[pkg] ?: 0L
         val now = System.currentTimeMillis()
-        val bannerText = if (expireAt > now) {
-            val remMin = ((expireAt - now + 59_999L) / 60_000L).coerceAtLeast(1L)
-            "🚫 $label đang bị chặn (còn $remMin phút)!"
-        } else {
-            "🚫 Ứng dụng $label đã bị phụ huynh chặn!"
-        }
-        lockOverlay.showBannerMessage(bannerText, durationMs = 6_000L, isWarning = true)
+        lockOverlay.showBannerMessage("🚫 Ứng dụng $label đã bị phụ huynh chặn!", durationMs = 6_000L, isWarning = true)
         if (now - lastBlockedNotifyMs > 60_000L) {
             lastBlockedNotifyMs = now
             sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Đã chặn mở ứng dụng <b>$label</b> (<code>$pkg</code>).")
@@ -254,12 +249,35 @@ class GuardForegroundService : Service() {
                     val screenOn = usageMonitor.isScreenActive()
                     val fgPkg = usageMonitor.getCurrentForegroundPackage()
 
+                    // Process per-app countdowns that just expired -> move to blocked permanently
+                    val newlyBlocked = prefs.processExpiredAppTimers()
+                    if (newlyBlocked.isNotEmpty()) {
+                        warnedAppLock5m.removeAll(newlyBlocked.toSet())
+                        val labels = newlyBlocked.map { usageMonitor.getAppLabel(it) }.distinct().joinToString(", ")
+                        if (!fgPkg.isNullOrBlank() && fgPkg in newlyBlocked) {
+                            GuardAccessibilityService.requestGoHome()
+                            lockOverlay.showBannerMessage("🚫 Hết giờ xem ${usageMonitor.getAppLabel(fgPkg)}! Ứng dụng đã bị chặn.", 8_000L, isWarning = true)
+                        }
+                        sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Hết giờ cho phép! Đã tự động CHẶN: <b>$labels</b>.")
+                    }
+
                     if (screenOn && !currentlyLocked && !fgPkg.isNullOrBlank() && fgPkg != packageName) {
                         if (fgPkg in prefs.getBlockedPackages()) {
                             GuardAccessibilityService.requestGoHome()
                             handleBlockedAppDetected(fgPkg)
                         } else {
                             prefs.addUsageTick(tickSeconds, fgPkg)
+                            // 5-minute warning if current foreground app has an active lock countdown
+                            val lockAt = prefs.getAppLockAtMap()[fgPkg] ?: 0L
+                            val now = System.currentTimeMillis()
+                            if (lockAt > now && fgPkg !in warnedAppLock5m) {
+                                val remMin = (lockAt - now) / 60_000L
+                                if (remMin in 1..5) {
+                                    warnedAppLock5m.add(fgPkg)
+                                    val label = usageMonitor.getAppLabel(fgPkg)
+                                    lockOverlay.showBannerMessage("⏳ $label chỉ còn $remMin phút nữa sẽ bị chặn!", 10_000L, isWarning = true)
+                                }
+                            }
                         }
                     }
 

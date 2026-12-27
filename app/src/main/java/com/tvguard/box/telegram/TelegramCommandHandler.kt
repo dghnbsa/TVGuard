@@ -455,22 +455,28 @@ class TelegramCommandHandler(
             )
             return
         }
-        prefs.addBlockedPackages(pkgs, durationMinutes)
         val names = pkgs.map { "${usageMonitor.getAppLabel(it)} (<code>$it</code>)" }
             .joinToString("\n• ", prefix = "• ")
-        val durationText = if (durationMinutes != null) {
-            val unlockAt = SimpleDateFormat("HH:mm", Locale.US)
-                .format(Date(System.currentTimeMillis() + durationMinutes * 60_000L))
-            "trong <b>$durationMinutes phút</b> (tự mở lại lúc <b>$unlockAt</b>)"
+        if (durationMinutes != null) {
+            val lockAt = prefs.scheduleAppBlockAfter(pkgs, durationMinutes)
+            val lockAtStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(lockAt))
+            botClient.sendMessage(
+                token,
+                chatId,
+                "⏳ <b>Đã cho phép xem trong $durationMinutes phút</b> (tự động CHẶN lúc <b>$lockAtStr</b>):\n$names\n\n" +
+                    "Hết $durationMinutes phút, ứng dụng sẽ tự động bị chặn cho tới khi bạn <code>/unblock</code> hoặc cấp thêm thời gian.",
+                mainMenuKeyboard()
+            )
         } else {
-            "<b>vĩnh viễn</b> (cho tới khi /unblock)"
+            prefs.addBlockedPackages(pkgs)
+            botClient.sendMessage(
+                token,
+                chatId,
+                "🚫 <b>Đã CHẶN ngay lập tức (vĩnh viễn cho tới khi /unblock):</b>\n$names\n\n" +
+                    "Nếu trẻ mở ứng dụng này, TVGuard sẽ lập tức đẩy ra màn hình chính.",
+                mainMenuKeyboard()
+            )
         }
-        botClient.sendMessage(
-            token,
-            chatId,
-            "🚫 <b>Đã CHẶN $durationText:</b>\n$names\n\nNếu trẻ mở ứng dụng này, TVGuard sẽ lập tức đẩy ra màn hình chính.",
-            mainMenuKeyboard()
-        )
     }
 
     private fun performUnlock(overrideMinutes: Int): String {
@@ -613,45 +619,63 @@ class TelegramCommandHandler(
 
     private fun buildBlockedListText(): String {
         val blocked = prefs.getBlockedPackages().sorted()
-        if (blocked.isEmpty()) {
-            return "✅ <b>Hiện không có ứng dụng nào bị chặn riêng.</b>\n\n" +
-                "<i>Chặn nhanh:</i> <code>/block youtube</code> hoặc <code>/block youtube 30</code> (chặn 30 phút)"
-        }
-        val expiryMap = prefs.getBlockedExpiryMap()
+        val pendingLocks = prefs.getAppLockAtMap().entries.sortedBy { it.value }
         val now = System.currentTimeMillis()
         val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
-        val sb = StringBuilder("🚫 <b>Danh sách ứng dụng đang bị chặn (${blocked.size}):</b>\n\n")
-        blocked.forEachIndexed { idx, pkg ->
-            val label = usageMonitor.getAppLabel(pkg)
-            val display = if (label != pkg) "<b>${escapeHtml(label)}</b> (<code>$pkg</code>)" else "<code>$pkg</code>"
-            val exp = expiryMap[pkg] ?: 0L
-            val timerSuffix = if (exp > now) {
-                val remMin = ((exp - now + 59_999L) / 60_000L).coerceAtLeast(1L)
-                " — ⏰ còn ${remMin}p (mở lúc ${timeFmt.format(Date(exp))})"
-            } else {
-                ""
-            }
-            sb.append("${idx + 1}. $display$timerSuffix\n")
+
+        if (blocked.isEmpty() && pendingLocks.isEmpty()) {
+            return "✅ <b>Hiện không có ứng dụng nào bị chặn hay giới hạn thời gian.</b>\n\n" +
+                "<i>Ví dụ:</i>\n" +
+                "• <code>/block youtube</code> — Chặn YouTube ngay\n" +
+                "• <code>/lock youtube 30</code> hoặc <code>/block youtube 30</code> — Cho xem YouTube 30 phút rồi tự chặn"
         }
-        sb.append("\n<i>Gỡ chặn:</i> <code>/unblock youtube</code> hoặc <code>/unblock all</code>")
+
+        val sb = StringBuilder()
+        if (pendingLocks.isNotEmpty()) {
+            sb.append("⏳ <b>App đang đếm ngược (hết giờ sẽ tự chặn):</b>\n")
+            pendingLocks.forEachIndexed { idx, (pkg, lockAt) ->
+                val label = usageMonitor.getAppLabel(pkg)
+                val display = if (label != pkg) "<b>${escapeHtml(label)}</b> (<code>$pkg</code>)" else "<code>$pkg</code>"
+                val remMin = ((lockAt - now + 59_999L) / 60_000L).coerceAtLeast(1L)
+                sb.append("${idx + 1}. $display — còn <b>${remMin}p</b> (tự chặn lúc ${timeFmt.format(Date(lockAt))})\n")
+            }
+            sb.append("\n")
+        }
+
+        if (blocked.isNotEmpty()) {
+            sb.append("🚫 <b>App đang bị chặn (${blocked.size}):</b>\n")
+            blocked.forEachIndexed { idx, pkg ->
+                val label = usageMonitor.getAppLabel(pkg)
+                val display = if (label != pkg) "<b>${escapeHtml(label)}</b> (<code>$pkg</code>)" else "<code>$pkg</code>"
+                sb.append("${idx + 1}. $display\n")
+            }
+            sb.append("\n")
+        }
+
+        sb.append("<i>Mở chặn:</i> <code>/unblock youtube</code> | <i>Cấp thêm giờ:</i> <code>/lock youtube 30</code>")
         return sb.toString().trimEnd()
     }
 
     private fun buildInstalledAppsText(): String {
         val apps = AppBlockerCatalog.listInstalledLaunchableApps(context)
         val blocked = prefs.getBlockedPackages()
+        val pending = prefs.getAppLockAtMap().keys
         if (apps.isEmpty()) {
             return "<i>Không tìm thấy ứng dụng nào trên Android Box.</i>"
         }
         val sb = StringBuilder("📱 <b>Ứng dụng đang cài trên Box (${apps.size}):</b>\n\n")
         apps.take(40).forEach { app ->
-            val icon = if (app.packageName in blocked) "🚫" else "✅"
+            val icon = when {
+                app.packageName in blocked -> "🚫"
+                app.packageName in pending -> "⏳"
+                else -> "✅"
+            }
             sb.append("$icon <b>${escapeHtml(app.appName)}</b> — <code>${app.packageName}</code>\n")
         }
         if (apps.size > 40) {
             sb.append("\n<i>...và ${apps.size - 40} ứng dụng khác.</i>")
         }
-        sb.append("\n\n<i>Chặn app bất kỳ:</i> <code>/block &lt;tên|package&gt; [phút]</code>")
+        sb.append("\n\n<i>Chặn ngay:</i> <code>/block &lt;app&gt;</code> | <i>Cho xem X phút rồi chặn:</i> <code>/lock &lt;app&gt; 30</code>")
         return sb.toString().trimEnd()
     }
 
@@ -662,7 +686,7 @@ class TelegramCommandHandler(
             • /menu — Mở bảng điều khiển nút bấm
             • /status — Xem trạng thái Online, app đang mở &amp; giờ còn lại
             • /stats — Xem thống kê các app đã xem hôm nay
-            • <code>/lock [tin nhắn]</code> — Khoá TV ngay (hoặc <code>/lock youtube 30</code> để chặn riêng app 30p)
+            • <code>/lock [tin nhắn]</code> — Khoá TV ngay (hoặc <code>/lock youtube 30</code>: cho xem YouTube 30p rồi tự chặn)
             • <code>/unlock [số_phút]</code> — Mở khoá TV (mặc định mở tạm 30p nếu hết giờ)
             • <code>/timer &lt;phút|off&gt;</code> — Hẹn giờ tự khoá TV sau X phút (dùng được cả khi không giới hạn ngày)
             • <code>/limit &lt;phút&gt;</code> — Đặt giới hạn ngày (0 = không giới hạn)
@@ -670,9 +694,9 @@ class TelegramCommandHandler(
             • /reset — Đặt lại đồng hồ hôm nay về 0
             • /schedule — Xem &amp; chỉnh lịch khung giờ theo thứ
             • /apps — Xem danh sách app đang cài trên Box
-            • <code>/block &lt;app&gt; [phút]</code> — Chặn riêng app (VD: <code>/block youtube</code>, <code>/block youtube 30</code>)
-            • <code>/unblock &lt;app|all&gt;</code> — Mở chặn app
-            • /blocked — Xem danh sách app đang bị chặn &amp; thời gian còn lại
+            • <code>/block &lt;app&gt; [phút]</code> — Chặn ngay (<code>/block youtube</code>) hoặc cho xem X phút rồi tự chặn (<code>/block youtube 30</code>)
+            • <code>/unblock &lt;app|all&gt;</code> — Mở chặn &amp; huỷ hẹn giờ chặn app
+            • /blocked — Xem danh sách app đang bị chặn &amp; app đang đếm ngược
             • <code>/msg &lt;nội dung&gt;</code> — Hiện thông báo lên màn hình TV
             • <code>/pin &lt;4-8 số&gt;</code> — Đổi mã PIN mở khoá trên TV
             • <code>/protect on|off</code> — Bật/tắt chặn mở Cài đặt &amp; gỡ app

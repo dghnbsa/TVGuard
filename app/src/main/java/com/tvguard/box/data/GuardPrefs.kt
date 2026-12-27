@@ -36,7 +36,7 @@ class GuardPrefs(context: Context) {
         private const val KEY_PARENT_UNLOCKED_UNTIL = "parent_unlocked_until_ms"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
         private const val KEY_BLOCKED_PACKAGES = "blocked_packages_json"
-        private const val KEY_BLOCKED_EXPIRY = "blocked_packages_expiry_json"
+        private const val KEY_APP_LOCK_AT = "app_lock_at_json"
         private const val KEY_TIMER_LOCK_AT = "timer_lock_at_ms"
         private const val KEY_TIMER_WARNED_5M = "timer_warned_5m"
     }
@@ -226,40 +226,28 @@ class GuardPrefs(context: Context) {
 
     @Synchronized
     fun getBlockedPackages(): Set<String> {
+        processExpiredAppTimers()
+        return getBlockedPackagesRaw()
+    }
+
+    private fun getBlockedPackagesRaw(): MutableSet<String> {
         val raw = prefs.getString(KEY_BLOCKED_PACKAGES, "[]") ?: "[]"
-        val current = try {
+        return try {
             val type = object : TypeToken<MutableSet<String>>() {}.type
             gson.fromJson<MutableSet<String>>(raw, type)?.filter { it.isNotBlank() }?.toMutableSet() ?: mutableSetOf()
         } catch (_: Exception) {
             mutableSetOf()
         }
-        val expiry = getBlockedExpiryMapInternal()
-        val now = System.currentTimeMillis()
-        var changed = false
-        val expiredPkgs = expiry.filterValues { it in 1..now }.keys.toList()
-        if (expiredPkgs.isNotEmpty()) {
-            current.removeAll(expiredPkgs.toSet())
-            expiredPkgs.forEach { expiry.remove(it) }
-            changed = true
-        }
-        if (changed) {
-            prefs.edit()
-                .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
-                .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
-                .apply()
-        }
-        return current
     }
 
     @Synchronized
-    fun getBlockedExpiryMap(): Map<String, Long> {
-        // Trigger pruning first
-        getBlockedPackages()
-        return getBlockedExpiryMapInternal()
+    fun getAppLockAtMap(): Map<String, Long> {
+        processExpiredAppTimers()
+        return getAppLockAtMapRaw()
     }
 
-    private fun getBlockedExpiryMapInternal(): MutableMap<String, Long> {
-        val raw = prefs.getString(KEY_BLOCKED_EXPIRY, "{}") ?: "{}"
+    private fun getAppLockAtMapRaw(): MutableMap<String, Long> {
+        val raw = prefs.getString(KEY_APP_LOCK_AT, "{}") ?: "{}"
         return try {
             val type = object : TypeToken<MutableMap<String, Long>>() {}.type
             gson.fromJson<MutableMap<String, Long>>(raw, type) ?: mutableMapOf()
@@ -268,41 +256,76 @@ class GuardPrefs(context: Context) {
         }
     }
 
+    /**
+     * Moves any app whose allowed countdown has expired into blockedPackages.
+     * Returns the list of packages that just became blocked on this call.
+     */
     @Synchronized
-    fun addBlockedPackages(packages: Collection<String>, durationMinutes: Int? = null) {
-        val current = getBlockedPackages().toMutableSet()
-        val expiry = getBlockedExpiryMapInternal()
-        val expireAt = if (durationMinutes != null && durationMinutes > 0) {
-            System.currentTimeMillis() + durationMinutes * 60_000L
-        } else {
-            null
-        }
+    fun processExpiredAppTimers(): List<String> {
+        val lockMap = getAppLockAtMapRaw()
+        if (lockMap.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
+        val expired = lockMap.filterValues { it in 1..now }.keys.toList()
+        if (expired.isEmpty()) return emptyList()
+
+        val blocked = getBlockedPackagesRaw()
+        blocked.addAll(expired)
+        expired.forEach { lockMap.remove(it) }
+        prefs.edit()
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
+            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
+            .apply()
+        return expired
+    }
+
+    /**
+     * Allows the given apps for [durationMinutes] from now, then automatically blocks them permanently
+     * until unblocked or granted more time.
+     */
+    @Synchronized
+    fun scheduleAppBlockAfter(packages: Collection<String>, durationMinutes: Int): Long {
+        val blocked = getBlockedPackagesRaw()
+        val lockMap = getAppLockAtMapRaw()
+        val lockAt = System.currentTimeMillis() + durationMinutes.coerceAtLeast(1) * 60_000L
         for (rawPkg in packages) {
             val pkg = rawPkg.trim()
             if (pkg.isBlank()) continue
-            current.add(pkg)
-            if (expireAt != null) {
-                expiry[pkg] = expireAt
-            } else {
-                expiry.remove(pkg)
-            }
+            blocked.remove(pkg)
+            lockMap[pkg] = lockAt
         }
         prefs.edit()
-            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
-            .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
+            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
+            .apply()
+        return lockAt
+    }
+
+    @Synchronized
+    fun addBlockedPackages(packages: Collection<String>) {
+        val blocked = getBlockedPackagesRaw()
+        val lockMap = getAppLockAtMapRaw()
+        for (rawPkg in packages) {
+            val pkg = rawPkg.trim()
+            if (pkg.isBlank()) continue
+            blocked.add(pkg)
+            lockMap.remove(pkg)
+        }
+        prefs.edit()
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
+            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
             .apply()
     }
 
     @Synchronized
     fun removeBlockedPackages(packages: Collection<String>) {
-        val current = getBlockedPackages().toMutableSet()
-        val expiry = getBlockedExpiryMapInternal()
+        val blocked = getBlockedPackagesRaw()
+        val lockMap = getAppLockAtMapRaw()
         val toRemove = packages.map { it.trim() }.toSet()
-        current.removeAll(toRemove)
-        toRemove.forEach { expiry.remove(it) }
+        blocked.removeAll(toRemove)
+        toRemove.forEach { lockMap.remove(it) }
         prefs.edit()
-            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
-            .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
+            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
             .apply()
     }
 
@@ -310,7 +333,7 @@ class GuardPrefs(context: Context) {
     fun clearBlockedPackages() {
         prefs.edit()
             .putString(KEY_BLOCKED_PACKAGES, "[]")
-            .putString(KEY_BLOCKED_EXPIRY, "{}")
+            .putString(KEY_APP_LOCK_AT, "{}")
             .apply()
     }
 }
