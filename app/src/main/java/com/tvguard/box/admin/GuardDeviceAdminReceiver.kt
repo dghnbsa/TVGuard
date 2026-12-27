@@ -52,6 +52,18 @@ class GuardDeviceAdminReceiver : DeviceAdminReceiver() {
             }
         }
 
+        fun lockDeviceNow(context: Context): Boolean {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+                ?: return false
+            if (!dpm.isAdminActive(getComponentName(context))) return false
+            return try {
+                dpm.lockNow()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         /**
          * Cleanly removes Device Owner and Device Admin so the app can be uninstalled normally
          * without needing a factory reset.

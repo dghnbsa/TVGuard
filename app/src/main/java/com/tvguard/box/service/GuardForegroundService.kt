@@ -3,8 +3,10 @@ package com.tvguard.box.service
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -29,11 +31,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class GuardForegroundService : Service() {
 
     companion object {
         private const val NOTIF_ID = 1001
+        private const val AUTO_SLEEP_AFTER_LOCK_MS = 5 * 60_000L
         private const val ACTION_START = "com.tvguard.box.ACTION_START"
         private const val ACTION_REEVALUATE = "com.tvguard.box.ACTION_REEVALUATE"
         private const val ACTION_REASSERT_LOCK = "com.tvguard.box.ACTION_REASSERT_LOCK"
@@ -125,8 +131,26 @@ class GuardForegroundService : Service() {
     private var monitorJob: Job? = null
     private var pollingJob: Job? = null
     private var currentlyLocked: Boolean = false
+    private var lockedSinceMs: Long = 0L
+    private var autoSleptForCurrentLock: Boolean = false
     private var lastAutoLockReason: String = ""
     private var lastBlockedNotifyMs: Long = 0L
+    private var lastScreenOnState: Boolean = true
+    private var lastTvWakeNotifyMs: Long = 0L
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    lastScreenOnState = true
+                    onTvWokeUp()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    lastScreenOnState = false
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -144,6 +168,8 @@ class GuardForegroundService : Service() {
                 prefs.overrideUntilMs = System.currentTimeMillis() + 30 * 60_000L
                 prefs.parentSessionUnlockedUntilMs = System.currentTimeMillis() + 10 * 60_000L
                 currentlyLocked = false
+                lockedSinceMs = 0L
+                autoSleptForCurrentLock = false
                 GuardAccessibilityService.isLockedState = false
                 LockActivity.dismissIfOpen()
                 sendAlertToAdmins("🔑 Phụ huynh vừa mở khoá <b>${prefs.boxName}</b> trực tiếp trên TV bằng mã PIN (mở tạm 30 phút).")
@@ -164,9 +190,34 @@ class GuardForegroundService : Service() {
             }
         )
 
+        lastScreenOnState = usageMonitor.isScreenActive()
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            registerReceiver(screenReceiver, filter)
+        } catch (_: Exception) {
+        }
+
         startForegroundWithType(buildNotification("Đang giám sát Android Box..."))
         startMonitorLoop()
         startTelegramPollingLoop()
+    }
+
+    private fun onTvWokeUp() {
+        val now = System.currentTimeMillis()
+        if (currentlyLocked) {
+            // Restart 5-minute auto-sleep countdown if TV is woken up while still locked
+            lockedSinceMs = now
+            autoSleptForCurrentLock = false
+        }
+        if (now - lastTvWakeNotifyMs < 60_000L) return
+        lastTvWakeNotifyMs = now
+        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(now))
+        val lockNote = if (currentlyLocked) "\n🔒 TV hiện đang ở trạng thái <b>KHOÁ</b> (sẽ tự tắt sau 5 phút nếu không mở khoá)." else ""
+        val usedStr = UsageMonitor.formatDuration(prefs.getUsedSecondsToday())
+        sendAlertToAdmins("📺 <b>${prefs.boxName}</b> vừa được <b>MỞ LÊN</b> lúc <b>$timeStr</b>!\n⏱ Đã xem hôm nay: <b>$usedStr</b>$lockNote")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -247,6 +298,12 @@ class GuardForegroundService : Service() {
             while (isActive) {
                 try {
                     val screenOn = usageMonitor.isScreenActive()
+                    if (screenOn && !lastScreenOnState) {
+                        lastScreenOnState = true
+                        onTvWokeUp()
+                    } else if (!screenOn && lastScreenOnState) {
+                        lastScreenOnState = false
+                    }
                     val fgPkg = usageMonitor.getCurrentForegroundPackage()
 
                     // Process per-app countdowns that just expired -> move to blocked permanently
@@ -283,9 +340,24 @@ class GuardForegroundService : Service() {
 
                     evaluatePolicyAndEnforce(notifyOnAutoLock = true)
                     checkWarnings(screenOn)
+                    checkAutoSleepAfterLock(screenOn)
                 } catch (_: Exception) {
                 }
                 delay(tickSeconds * 1000L)
+            }
+        }
+    }
+
+    private fun checkAutoSleepAfterLock(screenOn: Boolean) {
+        if (!currentlyLocked || !screenOn || autoSleptForCurrentLock || lockedSinceMs <= 0L) return
+        val elapsed = System.currentTimeMillis() - lockedSinceMs
+        if (elapsed >= AUTO_SLEEP_AFTER_LOCK_MS) {
+            autoSleptForCurrentLock = true
+            val slept = GuardDeviceAdminReceiver.lockDeviceNow(this) || GuardAccessibilityService.requestLockScreen()
+            if (slept) {
+                sendAlertToAdmins("💤 <b>${prefs.boxName}</b> đã tự động tắt màn hình / ngủ sau 5 phút bị khoá không có thao tác mở khoá.")
+            } else {
+                sendAlertToAdmins("⚠️ <b>${prefs.boxName}</b> đã bị khoá quá 5 phút nhưng chưa thể tự tắt màn hình (cần bật quyền Device Admin hoặc Trợ năng).")
             }
         }
     }
@@ -318,26 +390,30 @@ class GuardForegroundService : Service() {
             shouldLock = true
             title = if (timerExpiredNow) "Hết thời gian hẹn giờ" else "TV đã bị khoá từ xa"
             message = prefs.customLockMessage.ifBlank { "Phụ huynh đã khoá Android Box." }
-            subInfo = "Liên hệ phụ huynh hoặc mở bằng Telegram / mã PIN."
+            subInfo = "Mở bằng Telegram hoặc mã PIN. Tự tắt TV/Box sau 5 phút nếu không mở khoá."
             autoReasonKey = if (timerExpiredNow) "timer" else "manual"
         } else if (!hasOverride && !schedEval.allowed) {
             shouldLock = true
             title = "Ngoài khung giờ xem TV"
             message = "Hiện tại không phải khung giờ được phép xem TV."
-            subInfo = "Khung giờ tiếp theo: ${schedEval.nextAllowedText}"
+            subInfo = "Khung giờ tiếp theo: ${schedEval.nextAllowedText} • Tự tắt TV/Box sau 5 phút."
             autoReasonKey = "schedule"
         } else if (!hasOverride && overDailyLimit) {
             shouldLock = true
             title = "Hết thời gian xem TV hôm nay"
             val limitMin = limitSec / 60L
             message = "Bạn đã xem đủ $limitMin phút trong ngày hôm nay."
-            subInfo = "Hãy nghỉ ngơi hoặc nhờ phụ huynh cấp thêm thời gian qua Telegram."
+            subInfo = "Nhờ phụ huynh cấp thêm giờ qua Telegram • Tự tắt TV/Box sau 5 phút."
             autoReasonKey = "quota"
         }
 
         if (shouldLock) {
             val newlyLocked = !currentlyLocked
             currentlyLocked = true
+            if (newlyLocked || lockedSinceMs <= 0L) {
+                lockedSinceMs = nowMs
+                autoSleptForCurrentLock = false
+            }
             GuardAccessibilityService.isLockedState = true
 
             if (newlyLocked || forceShow || !lockOverlay.isShowing) {
@@ -363,12 +439,15 @@ class GuardForegroundService : Service() {
                 sendAlertToAdmins(
                     "🔒 <b>${prefs.boxName} đã tự động KHOÁ!</b>\n" +
                         "Lý do: <b>$title</b>\n" +
-                        "$message"
+                        "$message\n" +
+                        "💤 Sẽ tự tắt TV/Box sau 5 phút nếu không mở khoá."
                 )
             }
         } else {
             if (currentlyLocked || lockOverlay.isShowing) {
                 currentlyLocked = false
+                lockedSinceMs = 0L
+                autoSleptForCurrentLock = false
                 lastAutoLockReason = ""
                 GuardAccessibilityService.isLockedState = false
                 lockOverlay.hideLock()
@@ -470,6 +549,10 @@ class GuardForegroundService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
         isRunning = false
         telegramConnected = false
         lockOverlay.hideLock()

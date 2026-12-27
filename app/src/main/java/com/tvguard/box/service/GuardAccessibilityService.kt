@@ -1,6 +1,7 @@
 package com.tvguard.box.service
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Build
 import android.view.accessibility.AccessibilityEvent
 import com.tvguard.box.data.GuardPrefs
 
@@ -30,6 +31,13 @@ class GuardAccessibilityService : AccessibilityService() {
 
         fun requestGoHome(): Boolean {
             return instance?.performGlobalAction(GLOBAL_ACTION_HOME) ?: false
+        }
+
+        fun requestLockScreen(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return instance?.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) ?: false
+            }
+            return false
         }
     }
 
