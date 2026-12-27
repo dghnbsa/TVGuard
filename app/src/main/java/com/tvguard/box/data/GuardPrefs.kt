@@ -36,6 +36,7 @@ class GuardPrefs(context: Context) {
         private const val KEY_PARENT_UNLOCKED_UNTIL = "parent_unlocked_until_ms"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
         private const val KEY_BLOCKED_PACKAGES = "blocked_packages_json"
+        private const val KEY_BLOCKED_EXPIRY = "blocked_packages_expiry_json"
         private const val KEY_TIMER_LOCK_AT = "timer_lock_at_ms"
         private const val KEY_TIMER_WARNED_5M = "timer_warned_5m"
     }
@@ -226,30 +227,90 @@ class GuardPrefs(context: Context) {
     @Synchronized
     fun getBlockedPackages(): Set<String> {
         val raw = prefs.getString(KEY_BLOCKED_PACKAGES, "[]") ?: "[]"
-        return try {
-            val type = object : TypeToken<Set<String>>() {}.type
-            gson.fromJson<Set<String>>(raw, type)?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
+        val current = try {
+            val type = object : TypeToken<MutableSet<String>>() {}.type
+            gson.fromJson<MutableSet<String>>(raw, type)?.filter { it.isNotBlank() }?.toMutableSet() ?: mutableSetOf()
         } catch (_: Exception) {
-            emptySet()
+            mutableSetOf()
+        }
+        val expiry = getBlockedExpiryMapInternal()
+        val now = System.currentTimeMillis()
+        var changed = false
+        val expiredPkgs = expiry.filterValues { it in 1..now }.keys.toList()
+        if (expiredPkgs.isNotEmpty()) {
+            current.removeAll(expiredPkgs.toSet())
+            expiredPkgs.forEach { expiry.remove(it) }
+            changed = true
+        }
+        if (changed) {
+            prefs.edit()
+                .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
+                .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
+                .apply()
+        }
+        return current
+    }
+
+    @Synchronized
+    fun getBlockedExpiryMap(): Map<String, Long> {
+        // Trigger pruning first
+        getBlockedPackages()
+        return getBlockedExpiryMapInternal()
+    }
+
+    private fun getBlockedExpiryMapInternal(): MutableMap<String, Long> {
+        val raw = prefs.getString(KEY_BLOCKED_EXPIRY, "{}") ?: "{}"
+        return try {
+            val type = object : TypeToken<MutableMap<String, Long>>() {}.type
+            gson.fromJson<MutableMap<String, Long>>(raw, type) ?: mutableMapOf()
+        } catch (_: Exception) {
+            mutableMapOf()
         }
     }
 
     @Synchronized
-    fun addBlockedPackages(packages: Collection<String>) {
+    fun addBlockedPackages(packages: Collection<String>, durationMinutes: Int? = null) {
         val current = getBlockedPackages().toMutableSet()
-        current.addAll(packages.map { it.trim() }.filter { it.isNotBlank() })
-        prefs.edit().putString(KEY_BLOCKED_PACKAGES, gson.toJson(current)).apply()
+        val expiry = getBlockedExpiryMapInternal()
+        val expireAt = if (durationMinutes != null && durationMinutes > 0) {
+            System.currentTimeMillis() + durationMinutes * 60_000L
+        } else {
+            null
+        }
+        for (rawPkg in packages) {
+            val pkg = rawPkg.trim()
+            if (pkg.isBlank()) continue
+            current.add(pkg)
+            if (expireAt != null) {
+                expiry[pkg] = expireAt
+            } else {
+                expiry.remove(pkg)
+            }
+        }
+        prefs.edit()
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
+            .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
+            .apply()
     }
 
     @Synchronized
     fun removeBlockedPackages(packages: Collection<String>) {
         val current = getBlockedPackages().toMutableSet()
-        current.removeAll(packages.map { it.trim() }.toSet())
-        prefs.edit().putString(KEY_BLOCKED_PACKAGES, gson.toJson(current)).apply()
+        val expiry = getBlockedExpiryMapInternal()
+        val toRemove = packages.map { it.trim() }.toSet()
+        current.removeAll(toRemove)
+        toRemove.forEach { expiry.remove(it) }
+        prefs.edit()
+            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(current))
+            .putString(KEY_BLOCKED_EXPIRY, gson.toJson(expiry))
+            .apply()
     }
 
     @Synchronized
     fun clearBlockedPackages() {
-        prefs.edit().putString(KEY_BLOCKED_PACKAGES, "[]").apply()
+        prefs.edit()
+            .putString(KEY_BLOCKED_PACKAGES, "[]")
+            .putString(KEY_BLOCKED_EXPIRY, "{}")
+            .apply()
     }
 }

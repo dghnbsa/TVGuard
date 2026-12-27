@@ -205,8 +205,15 @@ class GuardForegroundService : Service() {
 
     private fun handleBlockedAppDetected(pkg: String) {
         val label = usageMonitor.getAppLabel(pkg)
-        lockOverlay.showBannerMessage("🚫 Ứng dụng $label đã bị phụ huynh chặn!", durationMs = 6_000L, isWarning = true)
+        val expireAt = prefs.getBlockedExpiryMap()[pkg] ?: 0L
         val now = System.currentTimeMillis()
+        val bannerText = if (expireAt > now) {
+            val remMin = ((expireAt - now + 59_999L) / 60_000L).coerceAtLeast(1L)
+            "🚫 $label đang bị chặn (còn $remMin phút)!"
+        } else {
+            "🚫 Ứng dụng $label đã bị phụ huynh chặn!"
+        }
+        lockOverlay.showBannerMessage(bannerText, durationMs = 6_000L, isWarning = true)
         if (now - lastBlockedNotifyMs > 60_000L) {
             lastBlockedNotifyMs = now
             sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Đã chặn mở ứng dụng <b>$label</b> (<code>$pkg</code>).")

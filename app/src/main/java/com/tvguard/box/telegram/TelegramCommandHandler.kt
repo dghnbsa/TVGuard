@@ -201,6 +201,18 @@ class TelegramCommandHandler(
                 botClient.sendMessage(token, chatId, buildStatsText(), mainMenuKeyboard())
             }
             "/lock" -> {
+                // Smart shortcut: "/lock youtube 30" blocks that app for 30 minutes instead of locking whole TV
+                val lockTokens = args.split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (lockTokens.size == 2) {
+                    val maybeMins = lockTokens[1].toIntOrNull()
+                    if (maybeMins != null && maybeMins in 1..1440) {
+                        val resolved = AppBlockerCatalog.resolvePackages(context, lockTokens[0])
+                        if (resolved.isNotEmpty()) {
+                            handleBlockAppCommand(token, chatId, lockTokens[0], maybeMins)
+                            return
+                        }
+                    }
+                }
                 prefs.overrideUntilMs = 0L
                 prefs.timerLockAtMs = 0L
                 prefs.timerWarned5m = false
@@ -354,6 +366,71 @@ class TelegramCommandHandler(
                     }
                 }
             }
+            "/apps" -> {
+                botClient.sendMessage(token, chatId, buildInstalledAppsText(), mainMenuKeyboard())
+            }
+            "/blocked" -> {
+                botClient.sendMessage(token, chatId, buildBlockedListText(), mainMenuKeyboard())
+            }
+            "/block" -> {
+                val tokens = args.split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (tokens.isEmpty()) {
+                    botClient.sendMessage(
+                        token,
+                        chatId,
+                        "⚠️ Cú pháp: <code>/block &lt;tên_app|package&gt; [số_phút]</code>\n" +
+                            "VD:\n" +
+                            "• <code>/block youtube</code> — Chặn YouTube vĩnh viễn\n" +
+                            "• <code>/block youtube 30</code> hoặc <code>/lock youtube 30</code> — Chặn YouTube trong 30 phút\n" +
+                            "• <code>/block tiktok 60</code> — Chặn TikTok trong 60 phút\n" +
+                            "Hoặc gõ /apps để xem danh sách app cài trên Box."
+                    )
+                } else {
+                    val lastAsMin = if (tokens.size >= 2) tokens.last().toIntOrNull() else null
+                    val durationMin = if (lastAsMin != null && lastAsMin in 1..1440) lastAsMin else null
+                    val query = if (durationMin != null) tokens.dropLast(1).joinToString(" ") else args
+                    handleBlockAppCommand(token, chatId, query, durationMin)
+                }
+            }
+            "/unblock" -> {
+                if (args.isBlank()) {
+                    botClient.sendMessage(
+                        token,
+                        chatId,
+                        "⚠️ Cú pháp: <code>/unblock &lt;tên_app | package | all&gt;</code>\nVD: <code>/unblock youtube</code> hoặc <code>/unblock all</code>"
+                    )
+                } else if (args.equals("all", ignoreCase = true)) {
+                    prefs.clearBlockedPackages()
+                    botClient.sendMessage(token, chatId, "✅ <b>Đã mở chặn tất cả các ứng dụng!</b>", mainMenuKeyboard())
+                } else {
+                    val pkgs = AppBlockerCatalog.resolvePackages(context, args)
+                    val blocked = prefs.getBlockedPackages()
+                    val matched = (pkgs + blocked.filter { it.contains(args, ignoreCase = true) }).distinct()
+                    if (matched.isEmpty()) {
+                        botClient.sendMessage(token, chatId, "❓ Không tìm thấy app nào trong danh sách chặn khớp với <code>${escapeHtml(args)}</code>.")
+                    } else {
+                        prefs.removeBlockedPackages(matched)
+                        botClient.sendMessage(
+                            token,
+                            chatId,
+                            "✅ <b>Đã mở chặn:</b> <code>${escapeHtml(args)}</code>\n\n${buildBlockedListText()}",
+                            mainMenuKeyboard()
+                        )
+                    }
+                }
+            }
+            "/allow_uninstall" -> {
+                prefs.protectionEnabled = false
+                prefs.manualLock = false
+                onPolicyChanged()
+                val result = GuardDeviceAdminReceiver.releaseDeviceOwnerAndAdmin(context)
+                botClient.sendMessage(
+                    token,
+                    chatId,
+                    "🔓 <b>Đã mở khoá gỡ cài đặt TVGuard!</b>\n\n${escapeHtml(result)}",
+                    mainMenuKeyboard()
+                )
+            }
             "/help" -> {
                 botClient.sendMessage(token, chatId, buildHelpText(), mainMenuKeyboard())
             }
@@ -366,6 +443,34 @@ class TelegramCommandHandler(
                 )
             }
         }
+    }
+
+    private fun handleBlockAppCommand(token: String, chatId: Long, query: String, durationMinutes: Int?) {
+        val pkgs = AppBlockerCatalog.resolvePackages(context, query)
+        if (pkgs.isEmpty()) {
+            botClient.sendMessage(
+                token,
+                chatId,
+                "❌ Không tìm thấy ứng dụng khớp với <code>${escapeHtml(query)}</code>.\nGõ /apps để xem chính xác tên/package."
+            )
+            return
+        }
+        prefs.addBlockedPackages(pkgs, durationMinutes)
+        val names = pkgs.map { "${usageMonitor.getAppLabel(it)} (<code>$it</code>)" }
+            .joinToString("\n• ", prefix = "• ")
+        val durationText = if (durationMinutes != null) {
+            val unlockAt = SimpleDateFormat("HH:mm", Locale.US)
+                .format(Date(System.currentTimeMillis() + durationMinutes * 60_000L))
+            "trong <b>$durationMinutes phút</b> (tự mở lại lúc <b>$unlockAt</b>)"
+        } else {
+            "<b>vĩnh viễn</b> (cho tới khi /unblock)"
+        }
+        botClient.sendMessage(
+            token,
+            chatId,
+            "🚫 <b>Đã CHẶN $durationText:</b>\n$names\n\nNếu trẻ mở ứng dụng này, TVGuard sẽ lập tức đẩy ra màn hình chính.",
+            mainMenuKeyboard()
+        )
     }
 
     private fun performUnlock(overrideMinutes: Int): String {
@@ -510,13 +615,23 @@ class TelegramCommandHandler(
         val blocked = prefs.getBlockedPackages().sorted()
         if (blocked.isEmpty()) {
             return "✅ <b>Hiện không có ứng dụng nào bị chặn riêng.</b>\n\n" +
-                "<i>Chặn nhanh:</i> <code>/block youtube</code>, <code>/block tiktok</code>, <code>/block netflix</code>"
+                "<i>Chặn nhanh:</i> <code>/block youtube</code> hoặc <code>/block youtube 30</code> (chặn 30 phút)"
         }
+        val expiryMap = prefs.getBlockedExpiryMap()
+        val now = System.currentTimeMillis()
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
         val sb = StringBuilder("🚫 <b>Danh sách ứng dụng đang bị chặn (${blocked.size}):</b>\n\n")
         blocked.forEachIndexed { idx, pkg ->
             val label = usageMonitor.getAppLabel(pkg)
             val display = if (label != pkg) "<b>${escapeHtml(label)}</b> (<code>$pkg</code>)" else "<code>$pkg</code>"
-            sb.append("${idx + 1}. $display\n")
+            val exp = expiryMap[pkg] ?: 0L
+            val timerSuffix = if (exp > now) {
+                val remMin = ((exp - now + 59_999L) / 60_000L).coerceAtLeast(1L)
+                " — ⏰ còn ${remMin}p (mở lúc ${timeFmt.format(Date(exp))})"
+            } else {
+                ""
+            }
+            sb.append("${idx + 1}. $display$timerSuffix\n")
         }
         sb.append("\n<i>Gỡ chặn:</i> <code>/unblock youtube</code> hoặc <code>/unblock all</code>")
         return sb.toString().trimEnd()
@@ -536,7 +651,7 @@ class TelegramCommandHandler(
         if (apps.size > 40) {
             sb.append("\n<i>...và ${apps.size - 40} ứng dụng khác.</i>")
         }
-        sb.append("\n\n<i>Chặn app bất kỳ:</i> <code>/block &lt;tên hoặc package&gt;</code>")
+        sb.append("\n\n<i>Chặn app bất kỳ:</i> <code>/block &lt;tên|package&gt; [phút]</code>")
         return sb.toString().trimEnd()
     }
 
@@ -547,17 +662,17 @@ class TelegramCommandHandler(
             • /menu — Mở bảng điều khiển nút bấm
             • /status — Xem trạng thái Online, app đang mở &amp; giờ còn lại
             • /stats — Xem thống kê các app đã xem hôm nay
-            • <code>/lock [tin nhắn]</code> — Khoá TV ngay lập tức
+            • <code>/lock [tin nhắn]</code> — Khoá TV ngay (hoặc <code>/lock youtube 30</code> để chặn riêng app 30p)
             • <code>/unlock [số_phút]</code> — Mở khoá TV (mặc định mở tạm 30p nếu hết giờ)
-            • <code>/timer &lt;phút|off&gt;</code> — Hẹn giờ tự khoá sau X phút (dùng được cả khi không giới hạn ngày)
+            • <code>/timer &lt;phút|off&gt;</code> — Hẹn giờ tự khoá TV sau X phút (dùng được cả khi không giới hạn ngày)
             • <code>/limit &lt;phút&gt;</code> — Đặt giới hạn ngày (0 = không giới hạn)
             • <code>/add &lt;phút&gt;</code> — Cộng/trừ thêm phút hôm nay (VD: <code>/add 30</code>)
             • /reset — Đặt lại đồng hồ hôm nay về 0
             • /schedule — Xem &amp; chỉnh lịch khung giờ theo thứ
             • /apps — Xem danh sách app đang cài trên Box
-            • <code>/block &lt;tên_app|pkg&gt;</code> — Chặn riêng app (VD: <code>/block youtube</code>, <code>/block tiktok</code>)
-            • <code>/unblock &lt;tên_app|all&gt;</code> — Mở chặn app
-            • /blocked — Xem danh sách app đang bị chặn
+            • <code>/block &lt;app&gt; [phút]</code> — Chặn riêng app (VD: <code>/block youtube</code>, <code>/block youtube 30</code>)
+            • <code>/unblock &lt;app|all&gt;</code> — Mở chặn app
+            • /blocked — Xem danh sách app đang bị chặn &amp; thời gian còn lại
             • <code>/msg &lt;nội dung&gt;</code> — Hiện thông báo lên màn hình TV
             • <code>/pin &lt;4-8 số&gt;</code> — Đổi mã PIN mở khoá trên TV
             • <code>/protect on|off</code> — Bật/tắt chặn mở Cài đặt &amp; gỡ app
