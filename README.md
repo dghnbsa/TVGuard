@@ -28,12 +28,12 @@
 2. Copy **Bot Token** (dạng `123456789:AAH...`).
 
 ### Bước 2: Tải & Cài đặt file APK lên Android Box
-Tải file `releases/TVGuard-v1.2.0.apk` trong repository này:
-- **Cách 1 (USB):** Copy file `TVGuard-v1.2.0.apk` vào USB, cắm vào Android Box và cài bằng trình quản lý file.
+Tải file `releases/TVGuard-v1.2.1.apk` trong repository này:
+- **Cách 1 (USB):** Copy file `TVGuard-v1.2.1.apk` vào USB, cắm vào Android Box và cài bằng trình quản lý file.
 - **Cách 2 (ADB từ máy tính):**
   ```bash
   adb connect <IP_ANDROID_BOX>:5555
-  adb install -r TVGuard-v1.2.0.apk
+  adb install -r TVGuard-v1.2.1.apk
   ```
 
 ### Bước 3: Cấu hình lần đầu trên Android Box (Quét QR bằng điện thoại — không cần gõ bằng remote!)
@@ -70,6 +70,7 @@ adb shell dpm set-device-owner com.tvguard.box/.admin.GuardDeviceAdminReceiver
 | `/stats` | Xem báo cáo tổng thời gian và top ứng dụng đã xem hôm nay |
 | `/lock [tin nhắn]` | Khoá màn hình TV ngay lập tức kèm lời nhắn |
 | `/unlock [số_phút]` | Mở khoá TV (mặc định mở tạm 30 phút nếu đã hết giờ/ngoài khung giờ) |
+| `/timer <phút\|off>` | Hẹn giờ tự khoá sau X phút (dùng được cả khi không giới hạn ngày) |
 | `/limit <phút>` | Đặt giới hạn phút xem mỗi ngày (`0` = không giới hạn) |
 | `/add <phút>` | Cộng/trừ thêm phút cho hôm nay (VD: `/add 30`, `/add -15`) |
 | `/reset` | Đặt lại thời gian xem hôm nay về 0 |

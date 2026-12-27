@@ -267,6 +267,16 @@ class GuardForegroundService : Service() {
 
     private fun evaluatePolicyAndEnforce(notifyOnAutoLock: Boolean, forceShow: Boolean = false) {
         val nowMs = System.currentTimeMillis()
+        var timerExpiredNow = false
+        if (prefs.timerLockAtMs > 0L && nowMs >= prefs.timerLockAtMs) {
+            prefs.timerLockAtMs = 0L
+            prefs.timerWarned5m = false
+            prefs.overrideUntilMs = 0L
+            prefs.manualLock = true
+            prefs.customLockMessage = "Đã hết thời gian hẹn giờ xem TV."
+            timerExpiredNow = true
+        }
+
         val hasOverride = nowMs < prefs.overrideUntilMs
         val schedEval = ScheduleManager.evaluateNow(prefs.getSchedule())
         val usedSec = prefs.getUsedSecondsToday()
@@ -281,10 +291,10 @@ class GuardForegroundService : Service() {
 
         if (prefs.manualLock) {
             shouldLock = true
-            title = "TV đã bị khoá từ xa"
+            title = if (timerExpiredNow) "Hết thời gian hẹn giờ" else "TV đã bị khoá từ xa"
             message = prefs.customLockMessage.ifBlank { "Phụ huynh đã khoá Android Box." }
             subInfo = "Liên hệ phụ huynh hoặc mở bằng Telegram / mã PIN."
-            autoReasonKey = "manual"
+            autoReasonKey = if (timerExpiredNow) "timer" else "manual"
         } else if (!hasOverride && !schedEval.allowed) {
             shouldLock = true
             title = "Ngoài khung giờ xem TV"
@@ -344,7 +354,20 @@ class GuardForegroundService : Service() {
 
     private fun checkWarnings(screenOn: Boolean) {
         if (!screenOn || currentlyLocked) return
-        if (System.currentTimeMillis() < prefs.overrideUntilMs) return
+        val nowMs = System.currentTimeMillis()
+
+        // Timer countdown 5-minute warning
+        val timerAt = prefs.timerLockAtMs
+        if (timerAt > nowMs && !prefs.timerWarned5m) {
+            val timerRemMin = (timerAt - nowMs) / 60_000L
+            if (timerRemMin in 1..5) {
+                prefs.timerWarned5m = true
+                lockOverlay.showBannerMessage("⏰ Hẹn giờ: chỉ còn $timerRemMin phút nữa TV sẽ tự khoá!", 12_000L, isWarning = true)
+                sendAlertToAdmins("⏰ <b>${prefs.boxName}</b>: Hẹn giờ chỉ còn <b>$timerRemMin phút</b> nữa sẽ tự khoá!")
+            }
+        }
+
+        if (nowMs < prefs.overrideUntilMs) return
 
         val limitSec = prefs.getEffectiveDailyLimitSeconds()
         if (limitSec <= 0L) return

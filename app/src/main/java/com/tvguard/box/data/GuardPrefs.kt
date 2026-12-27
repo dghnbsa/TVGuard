@@ -36,6 +36,8 @@ class GuardPrefs(context: Context) {
         private const val KEY_PARENT_UNLOCKED_UNTIL = "parent_unlocked_until_ms"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
         private const val KEY_BLOCKED_PACKAGES = "blocked_packages_json"
+        private const val KEY_TIMER_LOCK_AT = "timer_lock_at_ms"
+        private const val KEY_TIMER_WARNED_5M = "timer_warned_5m"
     }
 
     var botToken: String
@@ -83,6 +85,14 @@ class GuardPrefs(context: Context) {
     var overrideUntilMs: Long
         get() = prefs.getLong(KEY_OVERRIDE_UNTIL, 0L)
         set(value) = prefs.edit().putLong(KEY_OVERRIDE_UNTIL, value).apply()
+
+    var timerLockAtMs: Long
+        get() = prefs.getLong(KEY_TIMER_LOCK_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_TIMER_LOCK_AT, value).apply()
+
+    var timerWarned5m: Boolean
+        get() = prefs.getBoolean(KEY_TIMER_WARNED_5M, false)
+        set(value) = prefs.edit().putBoolean(KEY_TIMER_WARNED_5M, value).apply()
 
     var protectionEnabled: Boolean
         get() = prefs.getBoolean(KEY_PROTECTION_ENABLED, true)

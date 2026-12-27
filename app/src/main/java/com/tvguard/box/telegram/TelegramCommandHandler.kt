@@ -25,10 +25,12 @@ class TelegramCommandHandler(
         val ytPkgs = AppBlockerCatalog.SHORTCUTS["youtube"].orEmpty()
         val ytBlocked = prefs.getBlockedPackages().any { it in ytPkgs }
         val ytLabel = if (ytBlocked) "✅ Mở lại YouTube" else "🚫 Chặn YouTube"
+        val timerActive = prefs.timerLockAtMs > System.currentTimeMillis()
+        val timerLabel = if (timerActive) "⏰ Huỷ hẹn giờ khoá" else "⏰ Hẹn 30p khoá"
         return listOf(
             listOf("📊 Trạng thái" to "cb:status", "📈 Thống kê app" to "cb:stats"),
             listOf("🔒 Khoá ngay" to "cb:lock", "🔓 Mở khoá (30p)" to "cb:unlock"),
-            listOf("➕ Thêm 15 phút" to "cb:add15", "➕ Thêm 30 phút" to "cb:add30"),
+            listOf("➕ Thêm 15 phút" to "cb:add15", timerLabel to "cb:timer_toggle"),
             listOf(ytLabel to "cb:yt_toggle", "🚫 App đang chặn" to "cb:blocked"),
             listOf("🗓 Lịch khung giờ" to "cb:schedule", protectLabel to "cb:protect_toggle"),
             listOf("📱 DS App trên Box" to "cb:apps", "❓ Hướng dẫn lệnh" to "cb:help")
@@ -96,6 +98,8 @@ class TelegramCommandHandler(
             }
             "cb:lock" -> {
                 prefs.overrideUntilMs = 0L
+                prefs.timerLockAtMs = 0L
+                prefs.timerWarned5m = false
                 prefs.manualLock = true
                 prefs.customLockMessage = "TV đã bị khoá từ xa bởi phụ huynh."
                 onPolicyChanged()
@@ -120,6 +124,18 @@ class TelegramCommandHandler(
                 onPolicyChanged()
                 cbId?.let { botClient.answerCallbackQuery(token, it, "+30 phút") }
                 botClient.sendMessage(token, chatId, "➕ Đã cộng thêm <b>30 phút</b> cho hôm nay.\n\n${buildQuotaSummaryLine()}", mainMenuKeyboard())
+            }
+            "cb:timer_toggle" -> {
+                if (prefs.timerLockAtMs > System.currentTimeMillis()) {
+                    prefs.timerLockAtMs = 0L
+                    prefs.timerWarned5m = false
+                    cbId?.let { botClient.answerCallbackQuery(token, it, "Đã huỷ hẹn giờ") }
+                    botClient.sendMessage(token, chatId, "⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", mainMenuKeyboard())
+                } else {
+                    val msg = startCountdownTimer(30)
+                    cbId?.let { botClient.answerCallbackQuery(token, it, "Hẹn 30p khoá") }
+                    botClient.sendMessage(token, chatId, msg, mainMenuKeyboard())
+                }
             }
             "cb:schedule" -> {
                 cbId?.let { botClient.answerCallbackQuery(token, it) }
@@ -186,6 +202,8 @@ class TelegramCommandHandler(
             }
             "/lock" -> {
                 prefs.overrideUntilMs = 0L
+                prefs.timerLockAtMs = 0L
+                prefs.timerWarned5m = false
                 prefs.manualLock = true
                 prefs.customLockMessage = args.ifBlank { "TV đã bị khoá từ xa bởi phụ huynh." }
                 onPolicyChanged()
@@ -200,6 +218,27 @@ class TelegramCommandHandler(
                 val overrideMin = args.toIntOrNull()?.coerceIn(5, 720) ?: 30
                 val msg = performUnlock(overrideMin)
                 botClient.sendMessage(token, chatId, msg, mainMenuKeyboard())
+            }
+            "/timer" -> {
+                val normalized = args.trim().lowercase(Locale.US)
+                if (normalized == "off" || normalized == "cancel" || normalized == "0" || normalized == "huy") {
+                    prefs.timerLockAtMs = 0L
+                    prefs.timerWarned5m = false
+                    botClient.sendMessage(token, chatId, "⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", mainMenuKeyboard())
+                } else {
+                    val mins = normalized.toIntOrNull()
+                    if (mins == null || mins < 1 || mins > 720) {
+                        botClient.sendMessage(
+                            token,
+                            chatId,
+                            "⚠️ Cú pháp: <code>/timer &lt;phút&gt;</code> (1–720 phút) hoặc <code>/timer off</code>\n" +
+                                "VD: <code>/timer 30</code> — cho xem đúng 30 phút rồi tự khoá màn hình (dùng được cả khi không đặt giới hạn ngày)."
+                        )
+                    } else {
+                        val msg = startCountdownTimer(mins)
+                        botClient.sendMessage(token, chatId, msg, mainMenuKeyboard())
+                    }
+                }
             }
             "/limit" -> {
                 val mins = args.toIntOrNull()
@@ -348,6 +387,25 @@ class TelegramCommandHandler(
         }
     }
 
+    private fun startCountdownTimer(minutes: Int): String {
+        val lockAtMs = System.currentTimeMillis() + minutes * 60_000L
+        prefs.timerLockAtMs = lockAtMs
+        prefs.timerWarned5m = false
+        prefs.manualLock = false
+
+        val sched = ScheduleManager.evaluateNow(prefs.getSchedule())
+        val limitSec = prefs.getEffectiveDailyLimitSeconds()
+        val overQuota = limitSec > 0 && prefs.getUsedSecondsToday() >= limitSec
+        if (!sched.allowed || overQuota) {
+            prefs.overrideUntilMs = lockAtMs
+        }
+
+        onPolicyChanged()
+        val lockTimeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(lockAtMs))
+        return "⏰ <b>Đã đặt hẹn giờ khoá sau $minutes phút!</b>\n" +
+            "TV sẽ tự động khoá vào lúc <b>$lockTimeStr</b> (dùng <code>/timer off</code> để huỷ)."
+    }
+
     fun buildStatusText(): String {
         val screenOn = usageMonitor.isScreenActive()
         val fgPkg = usageMonitor.getCurrentForegroundPackage()
@@ -355,6 +413,11 @@ class TelegramCommandHandler(
         val sched = ScheduleManager.evaluateNow(prefs.getSchedule())
         val nowMs = System.currentTimeMillis()
         val overrideLeftMin = ((prefs.overrideUntilMs - nowMs) / 60_000L).coerceAtLeast(0L)
+        val timerLeftMin = if (prefs.timerLockAtMs > nowMs) ((prefs.timerLockAtMs - nowMs + 59_999L) / 60_000L) else 0L
+        val timerLine = if (timerLeftMin > 0L) {
+            val lockTimeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(prefs.timerLockAtMs))
+            "\n            • Hẹn giờ khoá: ⏰ <b>Còn ${timerLeftMin} phút</b> (tự khoá lúc $lockTimeStr)"
+        } else ""
         val isLocked = GuardAccessibilityService.isLockedState
 
         val lockReason = when {
@@ -381,7 +444,7 @@ class TelegramCommandHandler(
             • Màn hình TV: ${if (screenOn) "🟢 Đang bật" else "⚫ Đang tắt / Standby"}
             • Trạng thái khoá: <b>$lockReason</b>
             • Ứng dụng đang mở: <b>${escapeHtml(fgName)}</b>${if (!fgPkg.isNullOrBlank()) " (<code>$fgPkg</code>)" else ""}
-            • ${buildQuotaSummaryLine()}
+            • ${buildQuotaSummaryLine()}$timerLine
             • Khung giờ hôm nay: ${escapeHtml(sched.activeWindowText ?: "Cả ngày")}
             • Chống gỡ app: ${if (prefs.protectionEnabled) "🛡️ BẬT" else "⚠️ TẮT"} (Trợ năng: $accOk | Admin: $adminOk)
         """.trimIndent()
@@ -486,6 +549,7 @@ class TelegramCommandHandler(
             • /stats — Xem thống kê các app đã xem hôm nay
             • <code>/lock [tin nhắn]</code> — Khoá TV ngay lập tức
             • <code>/unlock [số_phút]</code> — Mở khoá TV (mặc định mở tạm 30p nếu hết giờ)
+            • <code>/timer &lt;phút|off&gt;</code> — Hẹn giờ tự khoá sau X phút (dùng được cả khi không giới hạn ngày)
             • <code>/limit &lt;phút&gt;</code> — Đặt giới hạn ngày (0 = không giới hạn)
             • <code>/add &lt;phút&gt;</code> — Cộng/trừ thêm phút hôm nay (VD: <code>/add 30</code>)
             • /reset — Đặt lại đồng hồ hôm nay về 0
