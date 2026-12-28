@@ -24,6 +24,7 @@ import com.tvguard.box.telegram.TelegramBotClient
 import com.tvguard.box.telegram.TelegramCommandHandler
 import com.tvguard.box.ui.LockActivity
 import com.tvguard.box.ui.MainActivity
+import com.tvguard.box.zalo.ZaloBotClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +62,14 @@ class GuardForegroundService : Service() {
 
         @Volatile
         var lastTelegramError: String = ""
+            private set
+
+        @Volatile
+        var zaloConnected: Boolean = false
+            private set
+
+        @Volatile
+        var lastZaloError: String = ""
             private set
 
         fun start(context: Context, fromBoot: Boolean = false, fromUpdate: Boolean = false) {
@@ -129,10 +138,12 @@ class GuardForegroundService : Service() {
     private lateinit var usageMonitor: UsageMonitor
     private lateinit var lockOverlay: LockOverlayManager
     private lateinit var botClient: TelegramBotClient
+    private lateinit var zaloClient: ZaloBotClient
     private lateinit var commandHandler: TelegramCommandHandler
 
     private var monitorJob: Job? = null
     private var pollingJob: Job? = null
+    private var zaloPollingJob: Job? = null
     private var currentlyLocked: Boolean = false
     private var lockedSinceMs: Long = 0L
     private var autoSleptForCurrentLock: Boolean = false
@@ -181,6 +192,7 @@ class GuardForegroundService : Service() {
         prefs = GuardPrefs(this)
         usageMonitor = UsageMonitor(this, prefs)
         botClient = TelegramBotClient()
+        zaloClient = ZaloBotClient()
 
         GuardDeviceAdminReceiver.enforceDeviceOwnerProtections(this)
 
@@ -227,6 +239,7 @@ class GuardForegroundService : Service() {
         startForegroundWithType(buildNotification("Đang giám sát Android Box..."))
         startMonitorLoop()
         startTelegramPollingLoop()
+        startZaloPollingLoop()
     }
 
     private fun onTvWokeUp() {
@@ -546,16 +559,21 @@ class GuardForegroundService : Service() {
             var backoffMs = 3_000L
 
             while (isActive) {
+                if (!prefs.isTelegramEnabled()) {
+                    telegramConnected = false
+                    lastTelegramError = ""
+                    delay(5_000L)
+                    continue
+                }
                 val token = prefs.botToken
                 if (token.isBlank()) {
                     telegramConnected = false
-                    lastTelegramError = "Chưa nhập Bot Token"
+                    lastTelegramError = "Chưa nhập Telegram Bot Token"
                     delay(5_000L)
                     continue
                 }
 
                 try {
-                    // Use fast 0s poll on first connect so Online notification fires immediately instead of waiting 25s
                     val pollTimeout = if (!announcedOnline) 0 else 25
                     val updates = botClient.getUpdates(token, prefs.telegramOffset, timeoutSec = pollTimeout)
                     telegramConnected = true
@@ -575,7 +593,7 @@ class GuardForegroundService : Service() {
                         } else {
                             "🟢 <b>${prefs.boxName}</b> (v${BuildConfig.VERSION_NAME}) đã <b>ONLINE</b> lúc <b>$timeStr</b> và sẵn sàng giám sát.\n⏱ Đã xem hôm nay: <b>$usedStr</b>"
                         }
-                        sendAlertToAdmins(statusMsg)
+                        sendAlertToTelegramAdmins(statusMsg)
                     }
 
                     for (upd in updates) {
@@ -598,18 +616,93 @@ class GuardForegroundService : Service() {
         }
     }
 
+    private fun startZaloPollingLoop() {
+        zaloPollingJob?.cancel()
+        zaloPollingJob = serviceScope.launch {
+            var announcedOnline = false
+            var clearedWebhook = false
+            var offlineSinceMs = 0L
+            var backoffMs = 3_000L
+
+            while (isActive) {
+                if (!prefs.isZaloEnabled()) {
+                    zaloConnected = false
+                    lastZaloError = ""
+                    delay(5_000L)
+                    continue
+                }
+                val token = prefs.zaloBotToken
+                if (token.isBlank()) {
+                    zaloConnected = false
+                    lastZaloError = "Chưa nhập Zalo Bot Token"
+                    delay(5_000L)
+                    continue
+                }
+
+                try {
+                    if (!clearedWebhook) {
+                        zaloClient.deleteWebhook(token)
+                        clearedWebhook = true
+                    }
+                    val pollTimeout = if (!announcedOnline) 1 else 25
+                    val updates = zaloClient.getUpdates(token, timeoutSec = pollTimeout)
+                    zaloConnected = true
+                    lastZaloError = ""
+                    backoffMs = 3_000L
+
+                    val now = System.currentTimeMillis()
+                    val reconnectedAfterOffline = offlineSinceMs > 0L && (now - offlineSinceMs) >= 90_000L
+                    offlineSinceMs = 0L
+
+                    if (!announcedOnline || reconnectedAfterOffline) {
+                        announcedOnline = true
+                        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(now))
+                        val usedStr = UsageMonitor.formatDuration(prefs.getUsedSecondsToday())
+                        val statusMsg = if (reconnectedAfterOffline) {
+                            "🟢 ${prefs.boxName} vừa kết nối ONLINE trở lại lúc $timeStr!\n⏱ Đã xem hôm nay: $usedStr"
+                        } else {
+                            "🟢 ${prefs.boxName} (v${BuildConfig.VERSION_NAME}) đã ONLINE trên Zalo lúc $timeStr và sẵn sàng giám sát.\n⏱ Đã xem hôm nay: $usedStr"
+                        }
+                        sendAlertToZaloAdmins(statusMsg)
+                    }
+
+                    for (upd in updates) {
+                        try {
+                            commandHandler.handleZaloUpdate(token, zaloClient, upd)
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    zaloConnected = false
+                    lastZaloError = e.message ?: "Mất kết nối Zalo Bot"
+                    if (offlineSinceMs == 0L) {
+                        offlineSinceMs = System.currentTimeMillis()
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                }
+            }
+        }
+    }
+
     private fun sendAlertToAdmins(htmlMessage: String) {
+        if (prefs.isTelegramEnabled()) {
+            sendAlertToTelegramAdmins(htmlMessage)
+        }
+        if (prefs.isZaloEnabled()) {
+            sendAlertToZaloAdmins(htmlMessage)
+        }
+    }
+
+    private fun sendAlertToTelegramAdmins(htmlMessage: String) {
         val token = prefs.botToken
         val admins = prefs.getAdminChatIds()
         if (token.isBlank() || admins.isEmpty()) return
         serviceScope.launch {
             for (chatId in admins) {
-                // Retry up to 6 times (~45s) so alerts fired right at boot/wake succeed once Wi-Fi finishes connecting
-                var sent = false
                 var waitMs = 3_000L
                 for (attempt in 1..6) {
                     if (botClient.sendMessage(token, chatId, htmlMessage, commandHandler.mainMenuKeyboard())) {
-                        sent = true
                         break
                     }
                     if (attempt < 6) {
@@ -617,8 +710,25 @@ class GuardForegroundService : Service() {
                         waitMs = (waitMs + 3_000L).coerceAtMost(12_000L)
                     }
                 }
-                if (!sent) {
-                    // Best-effort failed after retries
+            }
+        }
+    }
+
+    private fun sendAlertToZaloAdmins(htmlMessage: String) {
+        val token = prefs.zaloBotToken
+        val admins = prefs.getZaloAdminIds()
+        if (token.isBlank() || admins.isEmpty()) return
+        serviceScope.launch {
+            for (chatId in admins) {
+                var waitMs = 3_000L
+                for (attempt in 1..6) {
+                    if (zaloClient.sendMessage(token, chatId, htmlMessage)) {
+                        break
+                    }
+                    if (attempt < 6) {
+                        delay(waitMs)
+                        waitMs = (waitMs + 3_000L).coerceAtMost(12_000L)
+                    }
                 }
             }
         }
@@ -632,6 +742,7 @@ class GuardForegroundService : Service() {
         }
         isRunning = false
         telegramConnected = false
+        zaloConnected = false
         lockOverlay.hideLock()
         GuardAccessibilityService.isLockedState = false
         serviceScope.cancel()

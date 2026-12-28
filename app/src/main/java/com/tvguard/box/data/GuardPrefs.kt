@@ -39,6 +39,45 @@ class GuardPrefs(context: Context) {
         private const val KEY_APP_REMAINING_SEC = "app_remaining_sec_json"
         private const val KEY_TIMER_REMAINING_SEC = "timer_remaining_sec"
         private const val KEY_TIMER_WARNED_5M = "timer_warned_5m"
+        private const val KEY_BOT_PLATFORM = "bot_platform"
+        private const val KEY_ZALO_BOT_TOKEN = "zalo_bot_token"
+        private const val KEY_ZALO_ADMIN_IDS = "zalo_admin_ids"
+    }
+
+    // "telegram" (default), "zalo", or "both"
+    var botPlatform: String
+        get() = prefs.getString(KEY_BOT_PLATFORM, "telegram") ?: "telegram"
+        set(value) {
+            val v = value.lowercase(Locale.US)
+            val valid = if (v in setOf("telegram", "zalo", "both")) v else "telegram"
+            prefs.edit().putString(KEY_BOT_PLATFORM, valid).apply()
+        }
+
+    fun isTelegramEnabled(): Boolean = botPlatform == "telegram" || botPlatform == "both"
+    fun isZaloEnabled(): Boolean = botPlatform == "zalo" || botPlatform == "both"
+
+    var zaloBotToken: String
+        get() = prefs.getString(KEY_ZALO_BOT_TOKEN, "")?.trim() ?: ""
+        set(value) = prefs.edit().putString(KEY_ZALO_BOT_TOKEN, value.trim()).apply()
+
+    var zaloAdminIdsRaw: String
+        get() = prefs.getString(KEY_ZALO_ADMIN_IDS, "")?.trim() ?: ""
+        set(value) = prefs.edit().putString(KEY_ZALO_ADMIN_IDS, value.trim()).apply()
+
+    fun getZaloAdminIds(): Set<String> {
+        return zaloAdminIdsRaw
+            .split(",", ";", " ", "\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
+    fun addZaloAdminId(chatId: String) {
+        val clean = chatId.trim()
+        if (clean.isEmpty()) return
+        val current = getZaloAdminIds().toMutableSet()
+        current.add(clean)
+        zaloAdminIdsRaw = current.joinToString(",")
     }
 
     var botToken: String

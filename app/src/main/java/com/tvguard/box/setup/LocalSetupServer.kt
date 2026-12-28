@@ -130,8 +130,11 @@ class LocalSetupServer(
 
                     val form = parseFormEncoded(bodyBytes)
                     val boxName = form["box_name"]?.trim().orEmpty().ifEmpty { "Android TV Box" }
+                    val platform = form["bot_platform"]?.trim().orEmpty().ifEmpty { "telegram" }
                     val token = form["bot_token"]?.trim().orEmpty()
                     val adminIds = form["admin_ids"]?.trim().orEmpty()
+                    val zaloToken = form["zalo_bot_token"]?.trim().orEmpty()
+                    val zaloAdminIds = form["zalo_admin_ids"]?.trim().orEmpty()
                     val dailyLimit = form["daily_limit"]?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: prefs.dailyLimitMinutes
                     val pin = form["parent_pin"]?.trim().orEmpty()
 
@@ -141,20 +144,23 @@ class LocalSetupServer(
                     }
 
                     prefs.boxName = boxName
+                    prefs.botPlatform = platform
                     if (token.isNotEmpty()) prefs.botToken = token
                     prefs.adminChatIdsRaw = adminIds
+                    if (zaloToken.isNotEmpty()) prefs.zaloBotToken = zaloToken
+                    prefs.zaloAdminIdsRaw = zaloAdminIds
                     prefs.dailyLimitMinutes = dailyLimit
                     if (pin.isNotEmpty()) prefs.parentPin = pin
                     prefs.serviceEnabled = true
 
-                    onConfigSavedFromPhone("Đã cập nhật từ điện thoại: $boxName")
+                    onConfigSavedFromPhone("Đã cập nhật từ điện thoại ($platform): $boxName")
 
                     sendResponse(
                         sock,
                         200,
                         "text/html; charset=utf-8",
                         renderFormHtml(
-                            "✅ Đã lưu cấu hình lên Android Box thành công! Bây giờ hãy mở Telegram nhắn /start cho bot để liên kết Admin.",
+                            "✅ Đã lưu cấu hình lên Android Box thành công! Hãy mở Telegram/Zalo nhắn /start cho bot để liên kết Admin.",
                             isError = false
                         )
                     )
@@ -173,6 +179,10 @@ class LocalSetupServer(
             "<div style='background:$bg;border:1px solid $border;padding:12px 14px;border-radius:10px;margin-bottom:16px;font-size:14px;'>$bannerMsg</div>"
         } else ""
 
+        val selTele = if (prefs.botPlatform == "telegram") "selected" else ""
+        val selZalo = if (prefs.botPlatform == "zalo") "selected" else ""
+        val selBoth = if (prefs.botPlatform == "both") "selected" else ""
+
         return """
             <!DOCTYPE html>
             <html lang="vi">
@@ -186,34 +196,54 @@ class LocalSetupServer(
                 h2 { margin:0 0 6px 0; color:#38bdf8; font-size:20px; }
                 p.sub { margin:0 0 18px 0; color:#94a3b8; font-size:13px; }
                 label { display:block; font-size:13px; color:#cbd5e1; margin:12px 0 5px 0; }
-                input { width:100%; box-sizing:border-box; padding:12px; border-radius:10px; border:1px solid #475569; background:#0b1220; color:#f8fafc; font-size:15px; }
-                input:focus { outline:none; border-color:#38bdf8; }
+                input, select { width:100%; box-sizing:border-box; padding:12px; border-radius:10px; border:1px solid #475569; background:#0b1220; color:#f8fafc; font-size:15px; }
+                input:focus, select:focus { outline:none; border-color:#38bdf8; }
                 button { width:100%; margin-top:20px; padding:14px; border:none; border-radius:12px; background:#0284c7; color:#fff; font-size:16px; font-weight:700; cursor:pointer; }
                 button:active { background:#0369a1; }
                 .hint { font-size:12px; color:#94a3b8; margin-top:4px; }
+                .section { border-top:1px solid #334155; margin-top:16px; padding-top:8px; }
               </style>
             </head>
             <body>
               <div class="card">
                 <h2>🛡️ TVGuard — Cấu hình nhanh</h2>
-                <p class="sub">Dán Telegram Bot Token trực tiếp từ điện thoại rồi bấm Lưu để đồng bộ sang Android Box.</p>
+                <p class="sub">Chọn kênh điều khiển (Telegram / Zalo / Cả hai) và dán Bot Token trực tiếp từ điện thoại.</p>
                 $bannerHtml
                 <form method="POST" action="/save?k=$sessionKey">
                   <label>Tên Android Box</label>
                   <input type="text" name="box_name" value="${escapeAttr(prefs.boxName)}" placeholder="VD: TV Phòng Khách" />
 
-                  <label>Telegram Bot Token (từ @BotFather)</label>
-                  <input type="text" name="bot_token" value="${escapeAttr(prefs.botToken)}" placeholder="123456789:AAH..." autocomplete="off" />
-                  <div class="hint">Copy từ @BotFather rồi dán trực tiếp vào đây.</div>
+                  <label>Kênh điều khiển Bot</label>
+                  <select name="bot_platform">
+                    <option value="telegram" $selTele>Telegram Bot</option>
+                    <option value="zalo" $selZalo>Zalo Bot (bot.zapps.me)</option>
+                    <option value="both" $selBoth>Chạy song song cả Telegram + Zalo</option>
+                  </select>
 
-                  <label>Admin Chat ID (tuỳ chọn)</label>
-                  <input type="text" name="admin_ids" value="${escapeAttr(prefs.adminChatIdsRaw)}" placeholder="Để trống rồi nhắn /start cho bot để tự nhận" />
+                  <div class="section">
+                    <label>Telegram Bot Token (từ @BotFather)</label>
+                    <input type="text" name="bot_token" value="${escapeAttr(prefs.botToken)}" placeholder="123456789:AAH..." autocomplete="off" />
 
-                  <label>Giới hạn xem mỗi ngày (phút, 0 = không giới hạn)</label>
-                  <input type="number" name="daily_limit" value="${prefs.dailyLimitMinutes}" min="0" max="1440" />
+                    <label>Telegram Admin Chat ID (tuỳ chọn)</label>
+                    <input type="text" name="admin_ids" value="${escapeAttr(prefs.adminChatIdsRaw)}" placeholder="Để trống rồi nhắn /start cho bot" />
+                  </div>
 
-                  <label>Mã PIN phụ huynh (4-8 chữ số)</label>
-                  <input type="text" inputmode="numeric" name="parent_pin" value="${escapeAttr(prefs.parentPin)}" placeholder="1234" />
+                  <div class="section">
+                    <label>Zalo Bot Token (từ Zalo Bot Creator)</label>
+                    <input type="text" name="zalo_bot_token" value="${escapeAttr(prefs.zaloBotToken)}" placeholder="123456:ABC-DEF..." autocomplete="off" />
+                    <div class="hint">Tạo miễn phí qua OA Zalo Bot Manager trên app Zalo.</div>
+
+                    <label>Zalo Admin ID (tuỳ chọn)</label>
+                    <input type="text" name="zalo_admin_ids" value="${escapeAttr(prefs.zaloAdminIdsRaw)}" placeholder="Để trống rồi nhắn /start cho bot Zalo" />
+                  </div>
+
+                  <div class="section">
+                    <label>Giới hạn xem mỗi ngày (phút, 0 = không giới hạn)</label>
+                    <input type="number" name="daily_limit" value="${prefs.dailyLimitMinutes}" min="0" max="1440" />
+
+                    <label>Mã PIN phụ huynh (4-8 chữ số)</label>
+                    <input type="text" inputmode="numeric" name="parent_pin" value="${escapeAttr(prefs.parentPin)}" placeholder="1234" />
+                  </div>
 
                   <button type="submit">💾 Lưu cấu hình lên Android Box</button>
                 </form>

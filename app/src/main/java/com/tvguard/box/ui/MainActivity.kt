@@ -30,6 +30,7 @@ import com.tvguard.box.service.GuardForegroundService
 import com.tvguard.box.setup.LocalSetupServer
 import com.tvguard.box.setup.QrCodeHelper
 import com.tvguard.box.telegram.TelegramBotClient
+import com.tvguard.box.zalo.ZaloBotClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,9 +49,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvActionResult: TextView
     private lateinit var ivQrSetup: ImageView
     private lateinit var tvQrUrl: TextView
+    private lateinit var btnBotPlatform: Button
     private lateinit var etBoxName: EditText
     private lateinit var etBotToken: EditText
     private lateinit var etAdminIds: EditText
+    private lateinit var etZaloBotToken: EditText
+    private lateinit var etZaloAdminIds: EditText
     private lateinit var etDailyLimit: EditText
     private lateinit var etParentPin: EditText
 
@@ -62,6 +66,7 @@ class MainActivity : AppCompatActivity() {
 
     private var pinAuthenticatedThisVisit = false
     private var setupServer: LocalSetupServer? = null
+    private var selectedPlatform: String = "telegram"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +81,7 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
 
         // Require parent PIN if already configured and parent session is not active
-        if (prefs.botToken.isNotBlank() && !prefs.isParentSessionActive()) {
+        if ((prefs.botToken.isNotBlank() || prefs.zaloBotToken.isNotBlank()) && !prefs.isParentSessionActive()) {
             showPinGateDialog()
         } else {
             pinAuthenticatedThisVisit = true
@@ -146,9 +151,12 @@ class MainActivity : AppCompatActivity() {
         tvActionResult = findViewById(R.id.tvActionResult)
         ivQrSetup = findViewById(R.id.ivQrSetup)
         tvQrUrl = findViewById(R.id.tvQrUrl)
+        btnBotPlatform = findViewById(R.id.btnBotPlatform)
         etBoxName = findViewById(R.id.etBoxName)
         etBotToken = findViewById(R.id.etBotToken)
         etAdminIds = findViewById(R.id.etAdminIds)
+        etZaloBotToken = findViewById(R.id.etZaloBotToken)
+        etZaloAdminIds = findViewById(R.id.etZaloAdminIds)
         etDailyLimit = findViewById(R.id.etDailyLimit)
         etParentPin = findViewById(R.id.etParentPin)
 
@@ -160,14 +168,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadConfigIntoFields() {
+        selectedPlatform = prefs.botPlatform
+        updatePlatformButtonText()
         etBoxName.setText(prefs.boxName)
         etBotToken.setText(prefs.botToken)
         etAdminIds.setText(prefs.adminChatIdsRaw)
+        etZaloBotToken.setText(prefs.zaloBotToken)
+        etZaloAdminIds.setText(prefs.zaloAdminIdsRaw)
         etDailyLimit.setText(prefs.dailyLimitMinutes.toString())
         etParentPin.setText(prefs.parentPin)
     }
 
+    private fun updatePlatformButtonText() {
+        val label = when (selectedPlatform) {
+            "zalo" -> "Zalo Bot"
+            "both" -> "Cả hai (Telegram + Zalo)"
+            else -> "Telegram Bot"
+        }
+        btnBotPlatform.text = "📡 Kênh Bot: $label (bấm để đổi)"
+    }
+
     private fun setupListeners() {
+        btnBotPlatform.setOnClickListener {
+            selectedPlatform = when (selectedPlatform) {
+                "telegram" -> "zalo"
+                "zalo" -> "both"
+                else -> "telegram"
+            }
+            updatePlatformButtonText()
+        }
+
         findViewById<Button>(R.id.btnSaveConfig).setOnClickListener {
             saveConfig()
         }
@@ -278,6 +308,8 @@ class MainActivity : AppCompatActivity() {
         val boxName = etBoxName.text.toString().trim().ifEmpty { "Android TV Box" }
         val token = etBotToken.text.toString().trim()
         val adminIds = etAdminIds.text.toString().trim()
+        val zaloToken = etZaloBotToken.text.toString().trim()
+        val zaloAdminIds = etZaloAdminIds.text.toString().trim()
         val dailyLimit = etDailyLimit.text.toString().trim().toIntOrNull() ?: 120
         val pin = etParentPin.text.toString().trim()
 
@@ -288,78 +320,129 @@ class MainActivity : AppCompatActivity() {
         }
 
         prefs.boxName = boxName
+        prefs.botPlatform = selectedPlatform
         prefs.botToken = token
         prefs.adminChatIdsRaw = adminIds
+        prefs.zaloBotToken = zaloToken
+        prefs.zaloAdminIdsRaw = zaloAdminIds
         prefs.dailyLimitMinutes = dailyLimit.coerceAtLeast(0)
         prefs.parentPin = pin
         prefs.serviceEnabled = true
 
-        // Restart service to apply new token cleanly
+        // Restart service to apply new platform & tokens cleanly
         GuardForegroundService.stop(this)
         GuardForegroundService.start(this, fromBoot = false)
 
         tvActionResult.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
-        tvActionResult.text = "✅ Đã lưu cấu hình và khởi chạy dịch vụ giám sát!"
+        tvActionResult.text = "✅ Đã lưu cấu hình ($selectedPlatform) và khởi chạy dịch vụ giám sát!"
         refreshStatusUI()
     }
 
     private fun testTelegramConnection() {
-        val token = etBotToken.text.toString().trim()
-        if (token.isBlank()) {
+        val checkTele = selectedPlatform == "telegram" || selectedPlatform == "both"
+        val checkZalo = selectedPlatform == "zalo" || selectedPlatform == "both"
+        val teleToken = etBotToken.text.toString().trim()
+        val zaloToken = etZaloBotToken.text.toString().trim()
+
+        if (checkTele && teleToken.isBlank() && (!checkZalo || zaloToken.isBlank())) {
             tvActionResult.setTextColor(ContextCompat.getColor(this, R.color.accent_red))
-            tvActionResult.text = "❌ Vui lòng nhập Telegram Bot Token trước!"
+            tvActionResult.text = "❌ Vui lòng nhập Bot Token trước!"
             return
         }
+
         tvActionResult.setTextColor(ContextCompat.getColor(this, R.color.accent_blue))
-        tvActionResult.text = "⏳ Đang kiểm tra kết nối Telegram..."
+        tvActionResult.text = "⏳ Đang kiểm tra kết nối Bot..."
 
         uiScope.launch {
-            val client = TelegramBotClient()
-            val (ok, info) = withContext(Dispatchers.IO) { client.getMe(token) }
-            if (ok) {
-                val ids = etAdminIds.text.toString()
-                    .split(",", ";", " ", "\n")
-                    .mapNotNull { it.trim().toLongOrNull() }
-                var sentCount = 0
-                if (ids.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        for (id in ids) {
-                            if (client.sendMessage(token, id, "✅ Kết nối thành công với <b>${etBoxName.text}</b>!")) {
-                                sentCount++
+            val msgs = mutableListOf<String>()
+            var allOk = true
+
+            if (checkTele && teleToken.isNotBlank()) {
+                val client = TelegramBotClient()
+                val (ok, info) = withContext(Dispatchers.IO) { client.getMe(teleToken) }
+                if (ok) {
+                    val ids = etAdminIds.text.toString()
+                        .split(",", ";", " ", "\n")
+                        .mapNotNull { it.trim().toLongOrNull() }
+                    var sentCount = 0
+                    if (ids.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            for (id in ids) {
+                                if (client.sendMessage(teleToken, id, "✅ Kết nối Telegram thành công với <b>${etBoxName.text}</b>!")) {
+                                    sentCount++
+                                }
                             }
                         }
                     }
-                }
-                tvActionResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_green))
-                tvActionResult.text = if (ids.isEmpty()) {
-                    "✅ Bot hợp lệ ($info)! Hãy mở Telegram gửi /start cho $info để tự động liên kết Chat ID."
+                    msgs.add(
+                        if (ids.isEmpty()) "✅ Telegram ($info): hợp lệ! Nhắn /start cho bot để tự nhận ID."
+                        else "✅ Telegram ($info): đã gửi test $sentCount/${ids.size} Admin."
+                    )
                 } else {
-                    "✅ Bot hợp lệ ($info)! Đã gửi tin nhắn test tới $sentCount/${ids.size} Admin."
+                    allOk = false
+                    msgs.add("❌ Telegram: $info")
                 }
-            } else {
-                tvActionResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_red))
-                tvActionResult.text = "❌ Lỗi Telegram: $info"
             }
+
+            if (checkZalo && zaloToken.isNotBlank()) {
+                val zClient = ZaloBotClient()
+                val (ok, info) = withContext(Dispatchers.IO) { zClient.getMe(zaloToken) }
+                if (ok) {
+                    val ids = etZaloAdminIds.text.toString()
+                        .split(",", ";", " ", "\n")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                    var sentCount = 0
+                    if (ids.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            for (id in ids) {
+                                if (zClient.sendMessage(zaloToken, id, "✅ Kết nối Zalo Bot thành công với ${etBoxName.text}!")) {
+                                    sentCount++
+                                }
+                            }
+                        }
+                    }
+                    msgs.add(
+                        if (ids.isEmpty()) "✅ Zalo ($info): hợp lệ! Nhắn /start cho bot Zalo để tự nhận ID."
+                        else "✅ Zalo ($info): đã gửi test $sentCount/${ids.size} Admin."
+                    )
+                } else {
+                    allOk = false
+                    msgs.add("❌ Zalo: $info")
+                }
+            }
+
+            tvActionResult.setTextColor(
+                ContextCompat.getColor(this@MainActivity, if (allOk) R.color.accent_green else R.color.accent_red)
+            )
+            tvActionResult.text = msgs.joinToString("\n").ifBlank { "❌ Chưa nhập Token cho kênh đã chọn." }
         }
     }
 
     private fun refreshStatusUI() {
         val svcRunning = GuardForegroundService.isRunning
         val tgConnected = GuardForegroundService.telegramConnected
+        val zlConnected = GuardForegroundService.zaloConnected
+        val anyConnected = (prefs.isTelegramEnabled() && tgConnected) || (prefs.isZaloEnabled() && zlConnected)
         val usedSec = prefs.getUsedSecondsToday()
         val limitSec = prefs.getEffectiveDailyLimitSeconds()
         val sched = ScheduleManager.evaluateNow(prefs.getSchedule())
 
+        val connSummary = buildList {
+            if (prefs.isTelegramEnabled()) add("Tele: ${if (tgConnected) "ON" else "OFF"}")
+            if (prefs.isZaloEnabled()) add("Zalo: ${if (zlConnected) "ON" else "OFF"}")
+        }.joinToString(" | ")
+
         tvServiceBadge.text = when {
-            svcRunning && tgConnected -> "🟢 Service & Telegram ONLINE"
-            svcRunning -> "🟡 Service chạy (Telegram chờ kết nối)"
+            svcRunning && anyConnected -> "🟢 ONLINE ($connSummary)"
+            svcRunning -> "🟡 Service chạy ($connSummary)"
             else -> "🔴 Service đang tắt"
         }
         tvServiceBadge.setTextColor(
             ContextCompat.getColor(
                 this,
                 when {
-                    svcRunning && tgConnected -> R.color.accent_green
+                    svcRunning && anyConnected -> R.color.accent_green
                     svcRunning -> R.color.accent_amber
                     else -> R.color.accent_red
                 }
@@ -367,17 +450,22 @@ class MainActivity : AppCompatActivity() {
         )
 
         val limitStr = if (limitSec <= 0L) "Không giới hạn" else "${limitSec / 60} phút"
-        val adminsStr = prefs.getAdminChatIds().joinToString(", ").ifEmpty { "Chưa liên kết (gửi /start cho bot)" }
-        val tgErr = if (!tgConnected && GuardForegroundService.lastTelegramError.isNotBlank()) {
-            "\n• Ghi chú Telegram: ${GuardForegroundService.lastTelegramError}"
-        } else ""
+        val errNotes = buildList {
+            if (prefs.isTelegramEnabled() && !tgConnected && GuardForegroundService.lastTelegramError.isNotBlank()) {
+                add("Tele: ${GuardForegroundService.lastTelegramError}")
+            }
+            if (prefs.isZaloEnabled() && !zlConnected && GuardForegroundService.lastZaloError.isNotBlank()) {
+                add("Zalo: ${GuardForegroundService.lastZaloError}")
+            }
+        }
+        val errLine = if (errNotes.isNotEmpty()) "\n• Ghi chú: ${errNotes.joinToString(" | ")}" else ""
 
         tvLiveStatus.text = buildString {
             append("• Thời gian xem hôm nay: ${UsageMonitor.formatDuration(usedSec)} / $limitStr")
             append("   |   Khung giờ: ${sched.activeWindowText ?: "Cả ngày"}")
-            append("\n• Admin Telegram: $adminsStr")
+            append("\n• Kênh Bot: ${prefs.botPlatform.uppercase()}")
             append("   |   Chống gỡ: ${if (prefs.protectionEnabled) "BẬT" else "TẮT"}")
-            append(tgErr)
+            append(errLine)
         }
 
         val overlayOk = Settings.canDrawOverlays(this)

@@ -143,10 +143,23 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:paddingBottom="12dp"
-                    android:text="⚙️ Cấu hình Telegram &amp; Hạn mức"
+                    android:paddingBottom="10dp"
+                    android:text="⚙️ Cấu hình Bot (Telegram / Zalo) &amp; Hạn mức"
                     android:textColor="@color/accent_blue"
-                    android:textSize="17sp"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnBotPlatform"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginBottom="10dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:text="📡 Kênh Bot: Telegram (bấm để đổi)"
+                    android:textAllCaps="false"
+                    android:textColor="@color/accent_blue"
+                    android:textSize="13sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -159,9 +172,9 @@
                 <EditText
                     android:id="@+id/etBoxName"
                     android:layout_width="match_parent"
-                    android:layout_height="44dp"
+                    android:layout_height="42dp"
                     android:layout_marginTop="4dp"
-                    android:layout_marginBottom="10dp"
+                    android:layout_marginBottom="8dp"
                     android:background="@drawable/bg_tv_input"
                     android:hint="VD: TV Phòng Khách"
                     android:imeOptions="actionNext"
@@ -176,14 +189,14 @@
                     android:layout_height="wrap_content"
                     android:text="Telegram Bot Token (từ @BotFather):"
                     android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
 
                 <EditText
                     android:id="@+id/etBotToken"
                     android:layout_width="match_parent"
-                    android:layout_height="44dp"
+                    android:layout_height="42dp"
                     android:layout_marginTop="4dp"
-                    android:layout_marginBottom="10dp"
+                    android:layout_marginBottom="8dp"
                     android:background="@drawable/bg_tv_input"
                     android:hint="123456789:AAH..."
                     android:imeOptions="actionNext"
@@ -191,29 +204,73 @@
                     android:paddingHorizontal="12dp"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_secondary"
-                    android:textSize="14sp" />
+                    android:textSize="13sp" />
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Admin Chat ID (để trống rồi gửi /start cho bot để tự nhận):"
+                    android:text="Telegram Admin Chat ID (để trống rồi nhắn /start):"
                     android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
 
                 <EditText
                     android:id="@+id/etAdminIds"
                     android:layout_width="match_parent"
-                    android:layout_height="44dp"
+                    android:layout_height="42dp"
                     android:layout_marginTop="4dp"
-                    android:layout_marginBottom="10dp"
+                    android:layout_marginBottom="8dp"
                     android:background="@drawable/bg_tv_input"
-                    android:hint="VD: 5123456789 (cách nhau bằng dấu phẩy)"
+                    android:hint="VD: 5123456789"
                     android:imeOptions="actionNext"
                     android:inputType="textNoSuggestions"
                     android:paddingHorizontal="12dp"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_secondary"
-                    android:textSize="14sp" />
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Zalo Bot Token (từ Zalo Bot Creator):"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etZaloBotToken"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="4dp"
+                    android:layout_marginBottom="8dp"
+                    android:background="@drawable/bg_tv_input"
+                    android:hint="123456:ABC-DEF..."
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions"
+                    android:paddingHorizontal="12dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_secondary"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Zalo Admin ID (để trống rồi nhắn /start cho bot Zalo):"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etZaloAdminIds"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="4dp"
+                    android:layout_marginBottom="8dp"
+                    android:background="@drawable/bg_tv_input"
+                    android:hint="Tự nhận khi nhắn /start"
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions"
+                    android:paddingHorizontal="12dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_secondary"
+                    android:textSize="13sp" />
 
                 <LinearLayout
                     android:layout_width="match_parent"

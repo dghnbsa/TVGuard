@@ -9,6 +9,8 @@ import com.tvguard.box.monitor.AppBlockerCatalog
 import com.tvguard.box.monitor.UsageMonitor
 import com.tvguard.box.service.GuardAccessibilityService
 import com.tvguard.box.update.ApkUpdater
+import com.tvguard.box.zalo.ZaloBotClient
+import com.tvguard.box.zalo.ZaloUpdate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -91,7 +93,79 @@ class TelegramCommandHandler(
         }
 
         val text = update.text ?: return
-        handleTextCommand(token, update.chatId, text)
+        handleTextCommand(text) { msg, withMenu ->
+            botClient.sendMessage(token, update.chatId, msg, if (withMenu) mainMenuKeyboard() else null)
+        }
+    }
+
+    fun handleZaloUpdate(zaloToken: String, zaloClient: ZaloBotClient, update: ZaloUpdate) {
+        val admins = prefs.getZaloAdminIds()
+        val isAuthorized = admins.contains(update.chatId) || admins.contains(update.userId)
+
+        // First-time auto-bind if no Zalo Admin ID is configured yet
+        if (admins.isEmpty()) {
+            val cmd = update.text.lowercase(Locale.US).substringBefore(" ")
+            if (cmd == "/start" || cmd == "/bind" || cmd == "start") {
+                prefs.addZaloAdminId(update.chatId)
+                zaloClient.sendMessage(
+                    zaloToken,
+                    update.chatId,
+                    "✅ Đã liên kết Zalo thành công!\n" +
+                        "Zalo Chat ID của bạn (${update.chatId}) đã được lưu làm quản trị viên của ${prefs.boxName}.\n\n" +
+                        buildZaloMenuText()
+                )
+                return
+            }
+        }
+
+        if (!isAuthorized) {
+            zaloClient.sendMessage(
+                zaloToken,
+                update.chatId,
+                "⛔ Bạn không có quyền điều khiển ${prefs.boxName}.\n" +
+                    "Zalo Chat ID của bạn là: ${update.chatId}\n" +
+                    "Hãy thêm ID này vào mục Zalo Admin ID trên Android Box."
+            )
+            return
+        }
+
+        // Map quick numeric shortcuts on Zalo (since Zalo Bot API has no inline keyboards)
+        val normalizedText = when (update.text.trim()) {
+            "1" -> "/status"
+            "2" -> "/stats"
+            "3" -> "/lock"
+            "4" -> "/unlock"
+            "5" -> "/timer 30"
+            "6" -> "/blocked"
+            "7" -> "/help"
+            else -> update.text.trim()
+        }
+
+        if (normalizedText.equals("/menu", ignoreCase = true) || normalizedText.equals("/start", ignoreCase = true)) {
+            zaloClient.sendMessage(zaloToken, update.chatId, buildZaloMenuText())
+            return
+        }
+
+        handleTextCommand(normalizedText) { msg, _ ->
+            zaloClient.sendMessage(zaloToken, update.chatId, msg)
+        }
+    }
+
+    private fun buildZaloMenuText(): String {
+        return """
+            📺 TVGuard — ${prefs.boxName} (v${BuildConfig.VERSION_NAME})
+            Nhắn số hoặc gõ lệnh để điều khiển:
+            
+            1 — 📊 Xem trạng thái & app đang mở (/status)
+            2 — 📈 Thống kê app hôm nay (/stats)
+            3 — 🔒 Khoá TV ngay (/lock [tin nhắn])
+            4 — 🔓 Mở khoá TV (/unlock [phút])
+            5 — ⏰ Hẹn giờ xem TV 30 phút (/timer 30)
+            6 — 🚫 Xem app đang chặn (/blocked)
+            7 — ❓ Danh sách đầy đủ lệnh (/help)
+            
+            Chặn app nhanh: /block youtube | /block youtube 30 | /unblock youtube
+        """.trimIndent()
     }
 
     private fun handleCallback(token: String, update: TelegramUpdate) {
@@ -196,35 +270,30 @@ class TelegramCommandHandler(
         }
     }
 
-    private fun handleTextCommand(token: String, chatId: Long, rawText: String) {
+    private fun handleTextCommand(rawText: String, reply: (String, Boolean) -> Unit) {
         val parts = rawText.trim().split(Regex("\\s+"), limit = 2)
         val cmd = parts[0].lowercase(Locale.US).substringBefore("@")
         val args = if (parts.size > 1) parts[1].trim() else ""
 
         when (cmd) {
             "/start", "/menu" -> {
-                botClient.sendMessage(
-                    token,
-                    chatId,
-                    "📺 <b>TVGuard — ${escapeHtml(prefs.boxName)}</b>\nChọn chức năng điều khiển bên dưới:",
-                    mainMenuKeyboard()
-                )
+                reply("📺 <b>TVGuard — ${escapeHtml(prefs.boxName)}</b>\nChọn chức năng điều khiển bên dưới:", true)
             }
             "/status" -> {
-                botClient.sendMessage(token, chatId, buildStatusText(), mainMenuKeyboard())
+                reply(buildStatusText(), true)
             }
             "/stats" -> {
-                botClient.sendMessage(token, chatId, buildStatsText(), mainMenuKeyboard())
+                reply(buildStatsText(), true)
             }
             "/lock" -> {
-                // Smart shortcut: "/lock youtube 30" blocks that app for 30 minutes instead of locking whole TV
+                // Smart shortcut: "/lock youtube 30" blocks that app after 30 active minutes instead of locking whole TV
                 val lockTokens = args.split(Regex("\\s+")).filter { it.isNotBlank() }
                 if (lockTokens.size == 2) {
                     val maybeMins = lockTokens[1].toIntOrNull()
                     if (maybeMins != null && maybeMins in 1..1440) {
                         val resolved = AppBlockerCatalog.resolvePackages(context, lockTokens[0])
                         if (resolved.isNotEmpty()) {
-                            handleBlockAppCommand(token, chatId, lockTokens[0], maybeMins)
+                            handleBlockAppCommand(lockTokens[0], maybeMins, reply)
                             return
                         }
                     }
@@ -235,46 +304,38 @@ class TelegramCommandHandler(
                 prefs.manualLock = true
                 prefs.customLockMessage = args.ifBlank { "TV đã bị khoá từ xa bởi phụ huynh." }
                 onPolicyChanged()
-                botClient.sendMessage(
-                    token,
-                    chatId,
-                    "🔒 <b>Đã khoá TV ngay lập tức!</b>\n💬 Tin nhắn hiển thị: <i>${escapeHtml(prefs.customLockMessage)}</i>",
-                    mainMenuKeyboard()
-                )
+                reply("🔒 <b>Đã khoá TV ngay lập tức!</b>\n💬 Tin nhắn hiển thị: <i>${escapeHtml(prefs.customLockMessage)}</i>", true)
             }
             "/unlock" -> {
                 val overrideMin = args.toIntOrNull()?.coerceIn(5, 720) ?: 30
                 val msg = performUnlock(overrideMin)
-                botClient.sendMessage(token, chatId, msg, mainMenuKeyboard())
+                reply(msg, true)
             }
             "/timer" -> {
                 val normalized = args.trim().lowercase(Locale.US)
                 if (normalized == "off" || normalized == "cancel" || normalized == "0" || normalized == "huy") {
                     prefs.timerRemainingSec = -1L
                     prefs.timerWarned5m = false
-                    botClient.sendMessage(token, chatId, "⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", mainMenuKeyboard())
+                    reply("⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", true)
                 } else {
                     val mins = normalized.toIntOrNull()
                     if (mins == null || mins < 1 || mins > 720) {
-                        botClient.sendMessage(
-                            token,
-                            chatId,
+                        reply(
                             "⚠️ Cú pháp: <code>/timer &lt;phút&gt;</code> (1–720 phút) hoặc <code>/timer off</code>\n" +
-                                "VD: <code>/timer 30</code> — cho xem đúng 30 phút rồi tự khoá màn hình (dùng được cả khi không đặt giới hạn ngày)."
+                                "VD: <code>/timer 30</code> — chỉ đếm khi TV mở, xem đủ 30 phút sẽ tự khoá.",
+                            false
                         )
                     } else {
-                        val msg = startCountdownTimer(mins)
-                        botClient.sendMessage(token, chatId, msg, mainMenuKeyboard())
+                        reply(startCountdownTimer(mins), true)
                     }
                 }
             }
             "/limit" -> {
                 val mins = args.toIntOrNull()
                 if (mins == null || mins < 0 || mins > 1440) {
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "⚠️ Cú pháp: <code>/limit &lt;số_phút&gt;</code>\nVD: <code>/limit 120</code> (2 tiếng/ngày) hoặc <code>/limit 0</code> (không giới hạn)."
+                    reply(
+                        "⚠️ Cú pháp: <code>/limit &lt;số_phút&gt;</code>\nVD: <code>/limit 120</code> (2 tiếng/ngày) hoặc <code>/limit 0</code> (không giới hạn).",
+                        false
                     )
                 } else {
                     prefs.dailyLimitMinutes = mins
@@ -282,59 +343,40 @@ class TelegramCommandHandler(
                     prefs.warned5m = false
                     onPolicyChanged()
                     val desc = if (mins == 0) "Không giới hạn" else "$mins phút/ngày"
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "⏱ Đã đặt giới hạn xem mỗi ngày: <b>$desc</b>\n${buildQuotaSummaryLine()}",
-                        mainMenuKeyboard()
-                    )
+                    reply("⏱ Đã đặt giới hạn xem mỗi ngày: <b>$desc</b>\n${buildQuotaSummaryLine()}", true)
                 }
             }
             "/add" -> {
                 val delta = args.toIntOrNull()
                 if (delta == null || delta == 0 || delta < -600 || delta > 600) {
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "⚠️ Cú pháp: <code>/add &lt;số_phút&gt;</code>\nVD: <code>/add 30</code> hoặc <code>/add -15</code>"
-                    )
+                    reply("⚠️ Cú pháp: <code>/add &lt;số_phút&gt;</code>\nVD: <code>/add 30</code> hoặc <code>/add -15</code>", false)
                 } else {
                     prefs.addBonusMinutesToday(delta)
                     if (delta > 0 && prefs.manualLock) prefs.manualLock = false
                     onPolicyChanged()
                     val sign = if (delta > 0) "+$delta" else "$delta"
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "⏱ Đã điều chỉnh <b>$sign phút</b> cho hôm nay.\n${buildQuotaSummaryLine()}",
-                        mainMenuKeyboard()
-                    )
+                    reply("⏱ Đã điều chỉnh <b>$sign phút</b> cho hôm nay.\n${buildQuotaSummaryLine()}", true)
                 }
             }
             "/reset" -> {
                 prefs.resetTodayUsage()
                 prefs.manualLock = false
                 onPolicyChanged()
-                botClient.sendMessage(
-                    token,
-                    chatId,
-                    "🔄 Đã đặt lại thời gian xem hôm nay về <b>0 phút</b> và mở khoá TV.",
-                    mainMenuKeyboard()
-                )
+                reply("🔄 Đã đặt lại thời gian xem hôm nay về <b>0 phút</b> và mở khoá TV.", true)
             }
             "/schedule" -> {
                 if (args.isBlank()) {
-                    botClient.sendMessage(token, chatId, buildScheduleText(), mainMenuKeyboard())
+                    reply(buildScheduleText(), true)
                 } else {
                     val sub = args.split(Regex("\\s+"), limit = 2)
                     if (sub.size < 2) {
-                        botClient.sendMessage(token, chatId, buildScheduleHelp())
+                        reply(buildScheduleHelp(), false)
                         return
                     }
                     val targetDays = ScheduleManager.parseTargetDays(sub[0])
                     val rule = ScheduleManager.parseRule(sub[1])
                     if (targetDays == null || rule == null) {
-                        botClient.sendMessage(token, chatId, "❌ Định dạng lịch không hợp lệ.\n\n${buildScheduleHelp()}")
+                        reply("❌ Định dạng lịch không hợp lệ.\n\n${buildScheduleHelp()}", false)
                         return
                     }
                     val schedule = prefs.getSchedule()
@@ -343,95 +385,79 @@ class TelegramCommandHandler(
                     }
                     prefs.saveSchedule(schedule)
                     onPolicyChanged()
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "✅ <b>Đã cập nhật lịch khung giờ!</b>\n\n${buildScheduleText()}",
-                        mainMenuKeyboard()
-                    )
+                    reply("✅ <b>Đã cập nhật lịch khung giờ!</b>\n\n${buildScheduleText()}", true)
                 }
             }
             "/msg" -> {
                 if (args.isBlank()) {
-                    botClient.sendMessage(token, chatId, "⚠️ Cú pháp: <code>/msg &lt;nội dung hiển thị lên TV&gt;</code>")
+                    reply("⚠️ Cú pháp: <code>/msg &lt;nội dung hiển thị lên TV&gt;</code>", false)
                 } else {
                     onShowBanner("💬 Phụ huynh: $args")
-                    botClient.sendMessage(token, chatId, "✅ Đã hiển thị thông báo lên màn hình TV: <i>${escapeHtml(args)}</i>")
+                    reply("✅ Đã hiển thị thông báo lên màn hình TV: <i>${escapeHtml(args)}</i>", false)
                 }
             }
             "/pin" -> {
                 if (!args.matches(Regex("^\\d{4,8}$"))) {
-                    botClient.sendMessage(token, chatId, "⚠️ Mã PIN phải gồm 4 đến 8 chữ số. VD: <code>/pin 2580</code>")
+                    reply("⚠️ Mã PIN phải gồm 4 đến 8 chữ số. VD: <code>/pin 2580</code>", false)
                 } else {
                     prefs.parentPin = args
-                    botClient.sendMessage(token, chatId, "🔑 Đã đổi mã PIN phụ huynh trên TV thành: <code>$args</code>")
+                    reply("🔑 Đã đổi mã PIN phụ huynh trên TV thành: <code>$args</code>", false)
                 }
             }
             "/protect" -> {
                 when (args.lowercase(Locale.US)) {
                     "on", "1", "bat" -> {
                         prefs.protectionEnabled = true
-                        botClient.sendMessage(token, chatId, "🛡️ Đã <b>BẬT</b> chế độ chặn mở Cài đặt & chống gỡ ứng dụng.")
+                        reply("🛡️ Đã <b>BẬT</b> chế độ chặn mở Cài đặt & chống gỡ ứng dụng.", false)
                     }
                     "off", "0", "tat" -> {
                         prefs.protectionEnabled = false
-                        botClient.sendMessage(token, chatId, "⚠️ Đã <b>TẮT</b> chế độ chặn mở Cài đặt & chống gỡ ứng dụng.")
+                        reply("⚠️ Đã <b>TẮT</b> chế độ chặn mở Cài đặt & chống gỡ ứng dụng.", false)
                     }
                     else -> {
-                        botClient.sendMessage(token, chatId, "⚠️ Cú pháp: <code>/protect on</code> hoặc <code>/protect off</code>")
+                        reply("⚠️ Cú pháp: <code>/protect on</code> hoặc <code>/protect off</code>", false)
                     }
                 }
             }
             "/apps" -> {
-                botClient.sendMessage(token, chatId, buildInstalledAppsText(), mainMenuKeyboard())
+                reply(buildInstalledAppsText(), true)
             }
             "/blocked" -> {
-                botClient.sendMessage(token, chatId, buildBlockedListText(), mainMenuKeyboard())
+                reply(buildBlockedListText(), true)
             }
             "/block" -> {
                 val tokens = args.split(Regex("\\s+")).filter { it.isNotBlank() }
                 if (tokens.isEmpty()) {
-                    botClient.sendMessage(
-                        token,
-                        chatId,
+                    reply(
                         "⚠️ Cú pháp: <code>/block &lt;tên_app|package&gt; [số_phút]</code>\n" +
                             "VD:\n" +
                             "• <code>/block youtube</code> — Chặn YouTube vĩnh viễn\n" +
-                            "• <code>/block youtube 30</code> hoặc <code>/lock youtube 30</code> — Chặn YouTube trong 30 phút\n" +
-                            "• <code>/block tiktok 60</code> — Chặn TikTok trong 60 phút\n" +
-                            "Hoặc gõ /apps để xem danh sách app cài trên Box."
+                            "• <code>/block youtube 30</code> hoặc <code>/lock youtube 30</code> — Cấp 30 phút xem YouTube (chỉ đếm khi mở)\n" +
+                            "Hoặc gõ /apps để xem danh sách app cài trên Box.",
+                        false
                     )
                 } else {
                     val lastAsMin = if (tokens.size >= 2) tokens.last().toIntOrNull() else null
                     val durationMin = if (lastAsMin != null && lastAsMin in 1..1440) lastAsMin else null
                     val query = if (durationMin != null) tokens.dropLast(1).joinToString(" ") else args
-                    handleBlockAppCommand(token, chatId, query, durationMin)
+                    handleBlockAppCommand(query, durationMin, reply)
                 }
             }
             "/unblock" -> {
                 if (args.isBlank()) {
-                    botClient.sendMessage(
-                        token,
-                        chatId,
-                        "⚠️ Cú pháp: <code>/unblock &lt;tên_app | package | all&gt;</code>\nVD: <code>/unblock youtube</code> hoặc <code>/unblock all</code>"
-                    )
+                    reply("⚠️ Cú pháp: <code>/unblock &lt;tên_app | package | all&gt;</code>\nVD: <code>/unblock youtube</code> hoặc <code>/unblock all</code>", false)
                 } else if (args.equals("all", ignoreCase = true)) {
                     prefs.clearBlockedPackages()
-                    botClient.sendMessage(token, chatId, "✅ <b>Đã mở chặn tất cả các ứng dụng!</b>", mainMenuKeyboard())
+                    reply("✅ <b>Đã mở chặn tất cả các ứng dụng!</b>", true)
                 } else {
                     val pkgs = AppBlockerCatalog.resolvePackages(context, args)
                     val blocked = prefs.getBlockedPackages()
                     val matched = (pkgs + blocked.filter { it.contains(args, ignoreCase = true) }).distinct()
                     if (matched.isEmpty()) {
-                        botClient.sendMessage(token, chatId, "❓ Không tìm thấy app nào trong danh sách chặn khớp với <code>${escapeHtml(args)}</code>.")
+                        reply("❓ Không tìm thấy app nào trong danh sách chặn khớp với <code>${escapeHtml(args)}</code>.", false)
                     } else {
                         prefs.removeBlockedPackages(matched)
-                        botClient.sendMessage(
-                            token,
-                            chatId,
-                            "✅ <b>Đã mở chặn:</b> <code>${escapeHtml(args)}</code>\n\n${buildBlockedListText()}",
-                            mainMenuKeyboard()
-                        )
+                        reply("✅ <b>Đã mở chặn:</b> <code>${escapeHtml(args)}</code>\n\n${buildBlockedListText()}", true)
                     }
                 }
             }
@@ -440,12 +466,7 @@ class TelegramCommandHandler(
                 prefs.manualLock = false
                 onPolicyChanged()
                 val result = GuardDeviceAdminReceiver.releaseDeviceOwnerAndAdmin(context)
-                botClient.sendMessage(
-                    token,
-                    chatId,
-                    "🔓 <b>Đã mở khoá gỡ cài đặt TVGuard!</b>\n\n${escapeHtml(result)}",
-                    mainMenuKeyboard()
-                )
+                reply("🔓 <b>Đã mở khoá gỡ cài đặt TVGuard!</b>\n\n${escapeHtml(result)}", true)
             }
             "/update" -> {
                 if (args.isBlank()) {
@@ -454,31 +475,24 @@ class TelegramCommandHandler(
                     } else {
                         "📲 <b>Cài 1 chạm trên TV</b> (chưa bật Device Owner)"
                     }
-                    botClient.sendMessage(
-                        token,
-                        chatId,
+                    reply(
                         "⬆️ <b>Cập nhật TVGuard từ xa</b>\n\n" +
                             "• Phiên bản hiện tại: <b>v${BuildConfig.VERSION_NAME}</b>\n" +
                             "• Chế độ cài đặt: $mode\n\n" +
-                            "<b>2 cách cập nhật nhanh (không cần ADB/USB):</b>\n" +
-                            "1. <b>Gửi trực tiếp file <code>.apk</code></b> vào khung chat Telegram này.\n" +
-                            "2. Gửi lệnh <code>/update &lt;link_https_apk&gt;</code>.",
-                        mainMenuKeyboard()
+                            "<b>Cách cập nhật nhanh (không cần ADB/USB):</b>\n" +
+                            "1. Gửi lệnh <code>/update &lt;link_https_apk&gt;</code> (hoạt động trên cả Telegram &amp; Zalo).\n" +
+                            "2. Hoặc trên Telegram: thả trực tiếp file <code>.apk</code> vào khung chat.",
+                        true
                     )
                 } else {
-                    handleUrlUpdate(token, chatId, args.trim())
+                    handleUrlUpdate(args.trim(), reply)
                 }
             }
             "/help" -> {
-                botClient.sendMessage(token, chatId, buildHelpText(), mainMenuKeyboard())
+                reply(buildHelpText(), true)
             }
             else -> {
-                botClient.sendMessage(
-                    token,
-                    chatId,
-                    "❓ Không hiểu lệnh <code>${escapeHtml(cmd)}</code>. Gõ /help hoặc bấm nút bên dưới:",
-                    mainMenuKeyboard()
-                )
+                reply("❓ Không hiểu lệnh <code>${escapeHtml(cmd)}</code>. Gõ /help hoặc /menu:", true)
             }
         }
     }
@@ -496,49 +510,41 @@ class TelegramCommandHandler(
         botClient.sendMessage(token, chatId, "$prefix ${res.message}", mainMenuKeyboard())
     }
 
-    private fun handleUrlUpdate(token: String, chatId: Long, url: String) {
-        botClient.sendMessage(token, chatId, "⏳ Đang tải file APK từ link về Android Box...")
+    private fun handleUrlUpdate(url: String, reply: (String, Boolean) -> Unit) {
+        reply("⏳ Đang tải file APK từ link về Android Box...", false)
         val dest = ApkUpdater.getTempApkFile(context)
         val (dlOk, dlMsg) = botClient.downloadUrlToFile(url, dest)
         if (!dlOk) {
-            botClient.sendMessage(token, chatId, "❌ $dlMsg", mainMenuKeyboard())
+            reply("❌ $dlMsg", true)
             return
         }
         val res = ApkUpdater.installApk(context, prefs, dest)
         val prefix = if (res.ok) "🚀" else "❌"
-        botClient.sendMessage(token, chatId, "$prefix ${res.message}", mainMenuKeyboard())
+        reply("$prefix ${res.message}", true)
     }
 
-    private fun handleBlockAppCommand(token: String, chatId: Long, query: String, durationMinutes: Int?) {
+    private fun handleBlockAppCommand(query: String, durationMinutes: Int?, reply: (String, Boolean) -> Unit) {
         val pkgs = AppBlockerCatalog.resolvePackages(context, query)
         if (pkgs.isEmpty()) {
-            botClient.sendMessage(
-                token,
-                chatId,
-                "❌ Không tìm thấy ứng dụng khớp với <code>${escapeHtml(query)}</code>.\nGõ /apps để xem chính xác tên/package."
-            )
+            reply("❌ Không tìm thấy ứng dụng khớp với <code>${escapeHtml(query)}</code>.\nGõ /apps để xem chính xác tên/package.", false)
             return
         }
         val names = pkgs.map { "${usageMonitor.getAppLabel(it)} (<code>$it</code>)" }
             .joinToString("\n• ", prefix = "• ")
         if (durationMinutes != null) {
             prefs.scheduleAppActiveQuota(pkgs, durationMinutes)
-            botClient.sendMessage(
-                token,
-                chatId,
+            reply(
                 "⏳ <b>Đã cấp $durationMinutes phút xem thực tế</b> cho:\n$names\n\n" +
                     "• Chỉ trừ giờ khi TV mở và đang xem ứng dụng này (tắt TV hoặc thoát app sẽ <b>tự tạm dừng</b>, bật lại xem tiếp phần còn lại).\n" +
                     "• Hết đủ $durationMinutes phút xem sẽ <b>tự động CHẶN</b> cho tới khi bạn <code>/unblock</code> hoặc cấp thêm giờ.",
-                mainMenuKeyboard()
+                true
             )
         } else {
             prefs.addBlockedPackages(pkgs)
-            botClient.sendMessage(
-                token,
-                chatId,
+            reply(
                 "🚫 <b>Đã CHẶN ngay lập tức (vĩnh viễn cho tới khi /unblock):</b>\n$names\n\n" +
                     "Nếu trẻ mở ứng dụng này, TVGuard sẽ lập tức đẩy ra màn hình chính.",
-                mainMenuKeyboard()
+                true
             )
         }
     }
