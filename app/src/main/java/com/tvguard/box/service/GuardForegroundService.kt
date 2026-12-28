@@ -141,6 +141,8 @@ class GuardForegroundService : Service() {
     private var lastScreenOnState: Boolean = true
     private var lastTvWakeNotifyMs: Long = 0L
 
+    private var lastHdmiPlugged: Boolean? = null
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -150,6 +152,18 @@ class GuardForegroundService : Service() {
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     lastScreenOnState = false
+                }
+                "android.media.action.HDMI_AUDIO_PLUG" -> {
+                    val state = intent.getIntExtra("state", -1)
+                    if (state == 1) {
+                        val wasUnplugged = lastHdmiPlugged == false
+                        lastHdmiPlugged = true
+                        if (wasUnplugged) {
+                            onTvWokeUp()
+                        }
+                    } else if (state == 0) {
+                        lastHdmiPlugged = false
+                    }
                 }
             }
         }
@@ -198,6 +212,7 @@ class GuardForegroundService : Service() {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction("android.media.action.HDMI_AUDIO_PLUG")
             }
             registerReceiver(screenReceiver, filter)
         } catch (_: Exception) {
@@ -509,6 +524,7 @@ class GuardForegroundService : Service() {
         pollingJob?.cancel()
         pollingJob = serviceScope.launch {
             var announcedOnline = false
+            var offlineSinceMs = 0L
             var backoffMs = 3_000L
 
             while (isActive) {
@@ -521,17 +537,27 @@ class GuardForegroundService : Service() {
                 }
 
                 try {
-                    val updates = botClient.getUpdates(token, prefs.telegramOffset, timeoutSec = 25)
+                    // Use fast 0s poll on first connect so Online notification fires immediately instead of waiting 25s
+                    val pollTimeout = if (!announcedOnline) 0 else 25
+                    val updates = botClient.getUpdates(token, prefs.telegramOffset, timeoutSec = pollTimeout)
                     telegramConnected = true
                     lastTelegramError = ""
                     backoffMs = 3_000L
 
-                    if (!announcedOnline) {
+                    val now = System.currentTimeMillis()
+                    val reconnectedAfterOffline = offlineSinceMs > 0L && (now - offlineSinceMs) >= 90_000L
+                    offlineSinceMs = 0L
+
+                    if (!announcedOnline || reconnectedAfterOffline) {
                         announcedOnline = true
-                        val admins = prefs.getAdminChatIds()
-                        if (admins.isNotEmpty()) {
-                            sendAlertToAdmins("🟢 <b>${prefs.boxName}</b> đã kết nối Telegram và sẵn sàng giám sát.")
+                        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(now))
+                        val usedStr = UsageMonitor.formatDuration(prefs.getUsedSecondsToday())
+                        val statusMsg = if (reconnectedAfterOffline) {
+                            "🟢 <b>${prefs.boxName}</b> vừa kết nối <b>ONLINE</b> trở lại lúc <b>$timeStr</b>!\n⏱ Đã xem hôm nay: <b>$usedStr</b>"
+                        } else {
+                            "🟢 <b>${prefs.boxName}</b> (v${BuildConfig.VERSION_NAME}) đã <b>ONLINE</b> lúc <b>$timeStr</b> và sẵn sàng giám sát.\n⏱ Đã xem hôm nay: <b>$usedStr</b>"
                         }
+                        sendAlertToAdmins(statusMsg)
                     }
 
                     for (upd in updates) {
@@ -544,6 +570,9 @@ class GuardForegroundService : Service() {
                 } catch (e: Exception) {
                     telegramConnected = false
                     lastTelegramError = e.message ?: "Mất kết nối Telegram"
+                    if (offlineSinceMs == 0L) {
+                        offlineSinceMs = System.currentTimeMillis()
+                    }
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                 }
@@ -557,7 +586,22 @@ class GuardForegroundService : Service() {
         if (token.isBlank() || admins.isEmpty()) return
         serviceScope.launch {
             for (chatId in admins) {
-                botClient.sendMessage(token, chatId, htmlMessage, commandHandler.mainMenuKeyboard())
+                // Retry up to 6 times (~45s) so alerts fired right at boot/wake succeed once Wi-Fi finishes connecting
+                var sent = false
+                var waitMs = 3_000L
+                for (attempt in 1..6) {
+                    if (botClient.sendMessage(token, chatId, htmlMessage, commandHandler.mainMenuKeyboard())) {
+                        sent = true
+                        break
+                    }
+                    if (attempt < 6) {
+                        delay(waitMs)
+                        waitMs = (waitMs + 3_000L).coerceAtMost(12_000L)
+                    }
+                }
+                if (!sent) {
+                    // Best-effort failed after retries
+                }
             }
         }
     }
