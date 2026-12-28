@@ -312,17 +312,10 @@ class GuardForegroundService : Service() {
                     }
                     val fgPkg = usageMonitor.getCurrentForegroundPackage()
 
-                    // Process per-app countdowns that just expired -> move to blocked permanently
-                    val newlyBlocked = prefs.processExpiredAppTimers()
-                    if (newlyBlocked.isNotEmpty()) {
-                        warnedAppLock5m.removeAll(newlyBlocked.toSet())
-                        val labels = newlyBlocked.map { usageMonitor.getAppLabel(it) }.distinct().joinToString(", ")
-                        if (fgPkg.isNullOrBlank() || fgPkg in newlyBlocked) {
-                            kickToHome()
-                            val activeLabel = if (!fgPkg.isNullOrBlank()) usageMonitor.getAppLabel(fgPkg) else labels
-                            lockOverlay.showBannerMessage("🚫 Hết giờ xem $activeLabel! Ứng dụng đã bị chặn.", 8_000L, isWarning = true)
-                        }
-                        sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Hết giờ cho phép! Đã tự động CHẶN: <b>$labels</b>.")
+                    // Decrement active TV countdown timer ONLY when screen is ON and TV is unlocked
+                    if (screenOn && !currentlyLocked && prefs.timerRemainingSec > 0L) {
+                        val nextRem = (prefs.timerRemainingSec - tickSeconds).coerceAtLeast(0L)
+                        prefs.timerRemainingSec = nextRem
                     }
 
                     if (screenOn && !currentlyLocked && !fgPkg.isNullOrBlank() && fgPkg != packageName) {
@@ -331,16 +324,19 @@ class GuardForegroundService : Service() {
                             handleBlockedAppDetected(fgPkg)
                         } else {
                             prefs.addUsageTick(tickSeconds, fgPkg)
-                            // 5-minute warning if current foreground app has an active lock countdown
-                            val lockAt = prefs.getAppLockAtMap()[fgPkg] ?: 0L
-                            val now = System.currentTimeMillis()
-                            if (lockAt > now && fgPkg !in warnedAppLock5m) {
-                                val remMin = (lockAt - now) / 60_000L
-                                if (remMin in 1..5) {
-                                    warnedAppLock5m.add(fgPkg)
-                                    val label = usageMonitor.getAppLabel(fgPkg)
-                                    lockOverlay.showBannerMessage("⏳ $label chỉ còn $remMin phút nữa sẽ bị chặn!", 10_000L, isWarning = true)
-                                }
+                            // Decrement per-app active watch timer ONLY while this app is open on screen
+                            val appRemSec = prefs.tickAppRemainingSeconds(fgPkg, tickSeconds)
+                            if (appRemSec == 0L) {
+                                warnedAppLock5m.remove(fgPkg)
+                                val label = usageMonitor.getAppLabel(fgPkg)
+                                kickToHome()
+                                lockOverlay.showBannerMessage("🚫 Hết giờ xem $label! Ứng dụng đã bị chặn.", 8_000L, isWarning = true)
+                                sendAlertToAdmins("🚫 <b>${prefs.boxName}</b>: Đã hết thời gian xem <b>$label</b>! Đã tự động CHẶN ứng dụng này.")
+                            } else if (appRemSec != null && appRemSec in 1L..300L && fgPkg !in warnedAppLock5m) {
+                                warnedAppLock5m.add(fgPkg)
+                                val remMin = ((appRemSec + 59L) / 60L).coerceAtLeast(1L)
+                                val label = usageMonitor.getAppLabel(fgPkg)
+                                lockOverlay.showBannerMessage("⏳ $label chỉ còn $remMin phút nữa sẽ bị chặn!", 10_000L, isWarning = true)
                             }
                         }
                     }
@@ -386,8 +382,8 @@ class GuardForegroundService : Service() {
     private fun evaluatePolicyAndEnforce(notifyOnAutoLock: Boolean, forceShow: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         var timerExpiredNow = false
-        if (prefs.timerLockAtMs > 0L && nowMs >= prefs.timerLockAtMs) {
-            prefs.timerLockAtMs = 0L
+        if (prefs.timerRemainingSec == 0L) {
+            prefs.timerRemainingSec = -1L
             prefs.timerWarned5m = false
             prefs.overrideUntilMs = 0L
             prefs.manualLock = true
@@ -395,7 +391,7 @@ class GuardForegroundService : Service() {
             timerExpiredNow = true
         }
 
-        val hasOverride = nowMs < prefs.overrideUntilMs
+        val hasOverride = (nowMs < prefs.overrideUntilMs) || (prefs.timerRemainingSec > 0L)
         val schedEval = ScheduleManager.evaluateNow(prefs.getSchedule())
         val usedSec = prefs.getUsedSecondsToday()
         val limitSec = prefs.getEffectiveDailyLimitSeconds()
@@ -481,18 +477,16 @@ class GuardForegroundService : Service() {
         if (!screenOn || currentlyLocked) return
         val nowMs = System.currentTimeMillis()
 
-        // Timer countdown 5-minute warning
-        val timerAt = prefs.timerLockAtMs
-        if (timerAt > nowMs && !prefs.timerWarned5m) {
-            val timerRemMin = (timerAt - nowMs) / 60_000L
-            if (timerRemMin in 1..5) {
-                prefs.timerWarned5m = true
-                lockOverlay.showBannerMessage("⏰ Hẹn giờ: chỉ còn $timerRemMin phút nữa TV sẽ tự khoá!", 12_000L, isWarning = true)
-                sendAlertToAdmins("⏰ <b>${prefs.boxName}</b>: Hẹn giờ chỉ còn <b>$timerRemMin phút</b> nữa sẽ tự khoá!")
-            }
+        // Active TV timer 5-minute warning
+        val timerRemSec = prefs.timerRemainingSec
+        if (timerRemSec in 1L..300L && !prefs.timerWarned5m) {
+            val timerRemMin = ((timerRemSec + 59L) / 60L).coerceAtLeast(1L)
+            prefs.timerWarned5m = true
+            lockOverlay.showBannerMessage("⏰ Hẹn giờ: chỉ còn $timerRemMin phút nữa TV sẽ tự khoá!", 12_000L, isWarning = true)
+            sendAlertToAdmins("⏰ <b>${prefs.boxName}</b>: Hẹn giờ chỉ còn <b>$timerRemMin phút</b> nữa sẽ tự khoá!")
         }
 
-        if (nowMs < prefs.overrideUntilMs) return
+        if (nowMs < prefs.overrideUntilMs || timerRemSec > 0L) return
 
         val limitSec = prefs.getEffectiveDailyLimitSeconds()
         if (limitSec <= 0L) return

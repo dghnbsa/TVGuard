@@ -27,7 +27,7 @@ class TelegramCommandHandler(
         val ytPkgs = AppBlockerCatalog.SHORTCUTS["youtube"].orEmpty()
         val ytBlocked = prefs.getBlockedPackages().any { it in ytPkgs }
         val ytLabel = if (ytBlocked) "✅ Mở lại YouTube" else "🚫 Chặn YouTube"
-        val timerActive = prefs.timerLockAtMs > System.currentTimeMillis()
+        val timerActive = prefs.timerRemainingSec > 0L
         val timerLabel = if (timerActive) "⏰ Huỷ hẹn giờ khoá" else "⏰ Hẹn 30p khoá"
         return listOf(
             listOf("📊 Trạng thái" to "cb:status", "📈 Thống kê app" to "cb:stats"),
@@ -114,7 +114,7 @@ class TelegramCommandHandler(
             }
             "cb:lock" -> {
                 prefs.overrideUntilMs = 0L
-                prefs.timerLockAtMs = 0L
+                prefs.timerRemainingSec = -1L
                 prefs.timerWarned5m = false
                 prefs.manualLock = true
                 prefs.customLockMessage = "TV đã bị khoá từ xa bởi phụ huynh."
@@ -142,8 +142,8 @@ class TelegramCommandHandler(
                 botClient.sendMessage(token, chatId, "➕ Đã cộng thêm <b>30 phút</b> cho hôm nay.\n\n${buildQuotaSummaryLine()}", mainMenuKeyboard())
             }
             "cb:timer_toggle" -> {
-                if (prefs.timerLockAtMs > System.currentTimeMillis()) {
-                    prefs.timerLockAtMs = 0L
+                if (prefs.timerRemainingSec > 0L) {
+                    prefs.timerRemainingSec = -1L
                     prefs.timerWarned5m = false
                     cbId?.let { botClient.answerCallbackQuery(token, it, "Đã huỷ hẹn giờ") }
                     botClient.sendMessage(token, chatId, "⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", mainMenuKeyboard())
@@ -230,7 +230,7 @@ class TelegramCommandHandler(
                     }
                 }
                 prefs.overrideUntilMs = 0L
-                prefs.timerLockAtMs = 0L
+                prefs.timerRemainingSec = -1L
                 prefs.timerWarned5m = false
                 prefs.manualLock = true
                 prefs.customLockMessage = args.ifBlank { "TV đã bị khoá từ xa bởi phụ huynh." }
@@ -250,7 +250,7 @@ class TelegramCommandHandler(
             "/timer" -> {
                 val normalized = args.trim().lowercase(Locale.US)
                 if (normalized == "off" || normalized == "cancel" || normalized == "0" || normalized == "huy") {
-                    prefs.timerLockAtMs = 0L
+                    prefs.timerRemainingSec = -1L
                     prefs.timerWarned5m = false
                     botClient.sendMessage(token, chatId, "⏰ <b>Đã huỷ hẹn giờ khoá TV.</b>", mainMenuKeyboard())
                 } else {
@@ -522,13 +522,13 @@ class TelegramCommandHandler(
         val names = pkgs.map { "${usageMonitor.getAppLabel(it)} (<code>$it</code>)" }
             .joinToString("\n• ", prefix = "• ")
         if (durationMinutes != null) {
-            val lockAt = prefs.scheduleAppBlockAfter(pkgs, durationMinutes)
-            val lockAtStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(lockAt))
+            prefs.scheduleAppActiveQuota(pkgs, durationMinutes)
             botClient.sendMessage(
                 token,
                 chatId,
-                "⏳ <b>Đã cho phép xem trong $durationMinutes phút</b> (tự động CHẶN lúc <b>$lockAtStr</b>):\n$names\n\n" +
-                    "Hết $durationMinutes phút, ứng dụng sẽ tự động bị chặn cho tới khi bạn <code>/unblock</code> hoặc cấp thêm thời gian.",
+                "⏳ <b>Đã cấp $durationMinutes phút xem thực tế</b> cho:\n$names\n\n" +
+                    "• Chỉ trừ giờ khi TV mở và đang xem ứng dụng này (tắt TV hoặc thoát app sẽ <b>tự tạm dừng</b>, bật lại xem tiếp phần còn lại).\n" +
+                    "• Hết đủ $durationMinutes phút xem sẽ <b>tự động CHẶN</b> cho tới khi bạn <code>/unblock</code> hoặc cấp thêm giờ.",
                 mainMenuKeyboard()
             )
         } else {
@@ -563,22 +563,12 @@ class TelegramCommandHandler(
     }
 
     private fun startCountdownTimer(minutes: Int): String {
-        val lockAtMs = System.currentTimeMillis() + minutes * 60_000L
-        prefs.timerLockAtMs = lockAtMs
+        prefs.timerRemainingSec = minutes * 60L
         prefs.timerWarned5m = false
         prefs.manualLock = false
-
-        val sched = ScheduleManager.evaluateNow(prefs.getSchedule())
-        val limitSec = prefs.getEffectiveDailyLimitSeconds()
-        val overQuota = limitSec > 0 && prefs.getUsedSecondsToday() >= limitSec
-        if (!sched.allowed || overQuota) {
-            prefs.overrideUntilMs = lockAtMs
-        }
-
         onPolicyChanged()
-        val lockTimeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(lockAtMs))
-        return "⏰ <b>Đã đặt hẹn giờ khoá sau $minutes phút!</b>\n" +
-            "TV sẽ tự động khoá vào lúc <b>$lockTimeStr</b> (dùng <code>/timer off</code> để huỷ)."
+        return "⏰ <b>Đã đặt hẹn giờ xem TV: $minutes phút!</b>\n" +
+            "Chỉ trừ giờ khi TV đang mở (tắt TV sẽ tự tạm dừng, mở lại xem tiếp phần còn lại). Hết đủ $minutes phút sẽ tự khoá (dùng <code>/timer off</code> để huỷ)."
     }
 
     fun buildStatusText(): String {
@@ -588,10 +578,9 @@ class TelegramCommandHandler(
         val sched = ScheduleManager.evaluateNow(prefs.getSchedule())
         val nowMs = System.currentTimeMillis()
         val overrideLeftMin = ((prefs.overrideUntilMs - nowMs) / 60_000L).coerceAtLeast(0L)
-        val timerLeftMin = if (prefs.timerLockAtMs > nowMs) ((prefs.timerLockAtMs - nowMs + 59_999L) / 60_000L) else 0L
-        val timerLine = if (timerLeftMin > 0L) {
-            val lockTimeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(prefs.timerLockAtMs))
-            "\n            • Hẹn giờ khoá: ⏰ <b>Còn ${timerLeftMin} phút</b> (tự khoá lúc $lockTimeStr)"
+        val timerRemSec = prefs.timerRemainingSec
+        val timerLine = if (timerRemSec > 0L) {
+            "\n            • Hẹn giờ khoá: ⏰ <b>Còn ${UsageMonitor.formatDuration(timerRemSec)}</b> (chỉ đếm khi TV mở)"
         } else ""
         val isLocked = GuardAccessibilityService.isLockedState
 
@@ -683,25 +672,22 @@ class TelegramCommandHandler(
 
     private fun buildBlockedListText(): String {
         val blocked = prefs.getBlockedPackages().sorted()
-        val pendingLocks = prefs.getAppLockAtMap().entries.sortedBy { it.value }
-        val now = System.currentTimeMillis()
-        val timeFmt = SimpleDateFormat("HH:mm", Locale.US)
+        val pendingLocks = prefs.getAppRemainingSecMap().entries.sortedBy { it.value }
 
         if (blocked.isEmpty() && pendingLocks.isEmpty()) {
             return "✅ <b>Hiện không có ứng dụng nào bị chặn hay giới hạn thời gian.</b>\n\n" +
                 "<i>Ví dụ:</i>\n" +
                 "• <code>/block youtube</code> — Chặn YouTube ngay\n" +
-                "• <code>/lock youtube 30</code> hoặc <code>/block youtube 30</code> — Cho xem YouTube 30 phút rồi tự chặn"
+                "• <code>/lock youtube 30</code> hoặc <code>/block youtube 30</code> — Cấp 30 phút xem YouTube (chỉ đếm khi mở)"
         }
 
         val sb = StringBuilder()
         if (pendingLocks.isNotEmpty()) {
-            sb.append("⏳ <b>App đang đếm ngược (hết giờ sẽ tự chặn):</b>\n")
-            pendingLocks.forEachIndexed { idx, (pkg, lockAt) ->
+            sb.append("⏳ <b>App đang giới hạn thời gian (chỉ đếm khi đang mở):</b>\n")
+            pendingLocks.forEachIndexed { idx, (pkg, remSec) ->
                 val label = usageMonitor.getAppLabel(pkg)
                 val display = if (label != pkg) "<b>${escapeHtml(label)}</b> (<code>$pkg</code>)" else "<code>$pkg</code>"
-                val remMin = ((lockAt - now + 59_999L) / 60_000L).coerceAtLeast(1L)
-                sb.append("${idx + 1}. $display — còn <b>${remMin}p</b> (tự chặn lúc ${timeFmt.format(Date(lockAt))})\n")
+                sb.append("${idx + 1}. $display — còn <b>${UsageMonitor.formatDuration(remSec)}</b>\n")
             }
             sb.append("\n")
         }
@@ -723,7 +709,7 @@ class TelegramCommandHandler(
     private fun buildInstalledAppsText(): String {
         val apps = AppBlockerCatalog.listInstalledLaunchableApps(context)
         val blocked = prefs.getBlockedPackages()
-        val pending = prefs.getAppLockAtMap().keys
+        val pending = prefs.getAppRemainingSecMap().keys
         if (apps.isEmpty()) {
             return "<i>Không tìm thấy ứng dụng nào trên Android Box.</i>"
         }

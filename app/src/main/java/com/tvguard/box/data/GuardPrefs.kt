@@ -36,8 +36,8 @@ class GuardPrefs(context: Context) {
         private const val KEY_PARENT_UNLOCKED_UNTIL = "parent_unlocked_until_ms"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
         private const val KEY_BLOCKED_PACKAGES = "blocked_packages_json"
-        private const val KEY_APP_LOCK_AT = "app_lock_at_json"
-        private const val KEY_TIMER_LOCK_AT = "timer_lock_at_ms"
+        private const val KEY_APP_REMAINING_SEC = "app_remaining_sec_json"
+        private const val KEY_TIMER_REMAINING_SEC = "timer_remaining_sec"
         private const val KEY_TIMER_WARNED_5M = "timer_warned_5m"
     }
 
@@ -87,9 +87,10 @@ class GuardPrefs(context: Context) {
         get() = prefs.getLong(KEY_OVERRIDE_UNTIL, 0L)
         set(value) = prefs.edit().putLong(KEY_OVERRIDE_UNTIL, value).apply()
 
-    var timerLockAtMs: Long
-        get() = prefs.getLong(KEY_TIMER_LOCK_AT, 0L)
-        set(value) = prefs.edit().putLong(KEY_TIMER_LOCK_AT, value).apply()
+    // -1L = no active timer; >0L = remaining active screen-on seconds before auto-lock
+    var timerRemainingSec: Long
+        get() = prefs.getLong(KEY_TIMER_REMAINING_SEC, -1L)
+        set(value) = prefs.edit().putLong(KEY_TIMER_REMAINING_SEC, value).apply()
 
     var timerWarned5m: Boolean
         get() = prefs.getBoolean(KEY_TIMER_WARNED_5M, false)
@@ -226,7 +227,6 @@ class GuardPrefs(context: Context) {
 
     @Synchronized
     fun getBlockedPackages(): Set<String> {
-        processExpiredAppTimers()
         return getBlockedPackagesRaw()
     }
 
@@ -241,13 +241,12 @@ class GuardPrefs(context: Context) {
     }
 
     @Synchronized
-    fun getAppLockAtMap(): Map<String, Long> {
-        processExpiredAppTimers()
-        return getAppLockAtMapRaw()
+    fun getAppRemainingSecMap(): Map<String, Long> {
+        return getAppRemainingSecMapRaw()
     }
 
-    private fun getAppLockAtMapRaw(): MutableMap<String, Long> {
-        val raw = prefs.getString(KEY_APP_LOCK_AT, "{}") ?: "{}"
+    private fun getAppRemainingSecMapRaw(): MutableMap<String, Long> {
+        val raw = prefs.getString(KEY_APP_REMAINING_SEC, "{}") ?: "{}"
         return try {
             val type = object : TypeToken<MutableMap<String, Long>>() {}.type
             gson.fromJson<MutableMap<String, Long>>(raw, type) ?: mutableMapOf()
@@ -257,75 +256,81 @@ class GuardPrefs(context: Context) {
     }
 
     /**
-     * Moves any app whose allowed countdown has expired into blockedPackages.
-     * Returns the list of packages that just became blocked on this call.
+     * Decrements active watch time for [pkg] by [deltaSeconds] ONLY while it is open on screen.
+     * Returns:
+     *  - null if [pkg] has no active countdown
+     *  - 0L if [pkg] just hit 0 and was moved into blockedPackages
+     *  - >0L remaining seconds otherwise
      */
     @Synchronized
-    fun processExpiredAppTimers(): List<String> {
-        val lockMap = getAppLockAtMapRaw()
-        if (lockMap.isEmpty()) return emptyList()
-        val now = System.currentTimeMillis()
-        val expired = lockMap.filterValues { it in 1..now }.keys.toList()
-        if (expired.isEmpty()) return emptyList()
-
-        val blocked = getBlockedPackagesRaw()
-        blocked.addAll(expired)
-        expired.forEach { lockMap.remove(it) }
-        prefs.edit()
-            .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
-            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
-            .apply()
-        return expired
+    fun tickAppRemainingSeconds(pkg: String, deltaSeconds: Long): Long? {
+        val map = getAppRemainingSecMapRaw()
+        val current = map[pkg] ?: return null
+        val updated = (current - deltaSeconds).coerceAtLeast(0L)
+        return if (updated <= 0L) {
+            map.remove(pkg)
+            val blocked = getBlockedPackagesRaw()
+            blocked.add(pkg)
+            prefs.edit()
+                .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
+                .putString(KEY_APP_REMAINING_SEC, gson.toJson(map))
+                .apply()
+            0L
+        } else {
+            map[pkg] = updated
+            prefs.edit().putString(KEY_APP_REMAINING_SEC, gson.toJson(map)).apply()
+            updated
+        }
     }
 
     /**
-     * Allows the given apps for [durationMinutes] from now, then automatically blocks them permanently
-     * until unblocked or granted more time.
+     * Grants [durationMinutes] of ACTIVE watch time for the given apps.
+     * Time only counts down while the TV is ON and the app is open; pauses when TV is OFF or app closed.
      */
     @Synchronized
-    fun scheduleAppBlockAfter(packages: Collection<String>, durationMinutes: Int): Long {
+    fun scheduleAppActiveQuota(packages: Collection<String>, durationMinutes: Int): Long {
         val blocked = getBlockedPackagesRaw()
-        val lockMap = getAppLockAtMapRaw()
-        val lockAt = System.currentTimeMillis() + durationMinutes.coerceAtLeast(1) * 60_000L
+        val map = getAppRemainingSecMapRaw()
+        val seconds = durationMinutes.coerceAtLeast(1) * 60L
         for (rawPkg in packages) {
             val pkg = rawPkg.trim()
             if (pkg.isBlank()) continue
             blocked.remove(pkg)
-            lockMap[pkg] = lockAt
+            map[pkg] = seconds
         }
         prefs.edit()
             .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
-            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
+            .putString(KEY_APP_REMAINING_SEC, gson.toJson(map))
             .apply()
-        return lockAt
+        return seconds
     }
 
     @Synchronized
     fun addBlockedPackages(packages: Collection<String>) {
         val blocked = getBlockedPackagesRaw()
-        val lockMap = getAppLockAtMapRaw()
+        val map = getAppRemainingSecMapRaw()
         for (rawPkg in packages) {
             val pkg = rawPkg.trim()
             if (pkg.isBlank()) continue
             blocked.add(pkg)
-            lockMap.remove(pkg)
+            map.remove(pkg)
         }
         prefs.edit()
             .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
-            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
+            .putString(KEY_APP_REMAINING_SEC, gson.toJson(map))
             .apply()
     }
 
     @Synchronized
     fun removeBlockedPackages(packages: Collection<String>) {
         val blocked = getBlockedPackagesRaw()
-        val lockMap = getAppLockAtMapRaw()
+        val map = getAppRemainingSecMapRaw()
         val toRemove = packages.map { it.trim() }.toSet()
         blocked.removeAll(toRemove)
-        toRemove.forEach { lockMap.remove(it) }
+        toRemove.forEach { map.remove(it) }
         prefs.edit()
             .putString(KEY_BLOCKED_PACKAGES, gson.toJson(blocked))
-            .putString(KEY_APP_LOCK_AT, gson.toJson(lockMap))
+            .putString(KEY_APP_REMAINING_SEC, gson.toJson(map))
             .apply()
     }
 
@@ -333,7 +338,7 @@ class GuardPrefs(context: Context) {
     fun clearBlockedPackages() {
         prefs.edit()
             .putString(KEY_BLOCKED_PACKAGES, "[]")
-            .putString(KEY_APP_LOCK_AT, "{}")
+            .putString(KEY_APP_REMAINING_SEC, "{}")
             .apply()
     }
 }
