@@ -140,6 +140,7 @@ class GuardForegroundService : Service() {
     private var lastBlockedNotifyMs: Long = 0L
     private var lastScreenOnState: Boolean = true
     private var lastTvWakeNotifyMs: Long = 0L
+    private var lastTvSleepNotifyMs: Long = 0L
 
     private var lastHdmiPlugged: Boolean? = null
 
@@ -152,6 +153,7 @@ class GuardForegroundService : Service() {
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     lastScreenOnState = false
+                    onTvTurnedOff()
                 }
                 "android.media.action.HDMI_AUDIO_PLUG" -> {
                     val state = intent.getIntExtra("state", -1)
@@ -162,7 +164,11 @@ class GuardForegroundService : Service() {
                             onTvWokeUp()
                         }
                     } else if (state == 0) {
+                        val wasPlugged = lastHdmiPlugged == true
                         lastHdmiPlugged = false
+                        if (wasPlugged) {
+                            onTvTurnedOff()
+                        }
                     }
                 }
             }
@@ -236,6 +242,17 @@ class GuardForegroundService : Service() {
         val lockNote = if (currentlyLocked) "\n🔒 TV hiện đang ở trạng thái <b>KHOÁ</b> (sẽ tự tắt sau 5 phút nếu không mở khoá)." else ""
         val usedStr = UsageMonitor.formatDuration(prefs.getUsedSecondsToday())
         sendAlertToAdmins("📺 <b>${prefs.boxName}</b> vừa được <b>MỞ LÊN</b> lúc <b>$timeStr</b>!\n⏱ Đã xem hôm nay: <b>$usedStr</b>$lockNote")
+    }
+
+    private fun onTvTurnedOff() {
+        val now = System.currentTimeMillis()
+        if (now - lastTvSleepNotifyMs < 60_000L) return
+        lastTvSleepNotifyMs = now
+        val timeStr = SimpleDateFormat("HH:mm", Locale.US).format(Date(now))
+        val usedStr = UsageMonitor.formatDuration(prefs.getUsedSecondsToday())
+        val timerRem = prefs.timerRemainingSec
+        val timerNote = if (timerRem > 0L) "\n⏰ Hẹn giờ khoá đã tạm dừng ở mốc còn <b>${UsageMonitor.formatDuration(timerRem)}</b>." else ""
+        sendAlertToAdmins("⚫ <b>${prefs.boxName}</b> vừa được <b>TẮT / NGỦ</b> lúc <b>$timeStr</b>.\n⏱ Tổng thời gian đã xem hôm nay: <b>$usedStr</b>$timerNote")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -324,6 +341,7 @@ class GuardForegroundService : Service() {
                         onTvWokeUp()
                     } else if (!screenOn && lastScreenOnState) {
                         lastScreenOnState = false
+                        onTvTurnedOff()
                     }
                     val fgPkg = usageMonitor.getCurrentForegroundPackage()
 
